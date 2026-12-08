@@ -3,16 +3,17 @@
 // to /comments/youtube. Instagram: read here with the token WF4 already uses.
 // Nothing is ever posted to YouTube or Instagram: Niko pastes the reply himself.
 //
-// Privacy (privacy.md): comment text never leaves the server. The model that sorts comments is the
-// local one (Ollama), never a hosted API, and comment rows are deleted after 30 days.
+// Privacy (privacy.md): only the comment text goes out, to Gemini (Google) or, if that fails, Groq,
+// with @handles and links masked. Never the commenter's name, id or channel. If both fail, the
+// comment is sorted by fixed rules. Comment rows are deleted after 30 days.
 import { config } from './config.js';
 import { CATALOG } from './data/catalog.js';
 import { one, q, getSetting, setSetting } from './db.js';
 import type { Facts } from './facts.js';
-import { chatLocalJson, unloadModels } from './llm.js';
+import { chatCommentJson } from './llm.js';
 import { ig, igToken, igTokenDead, IG_TOKEN_STEPS } from './publish.js';
 import { esc, say } from './telegram.js';
-import { draftFor, modelPrompt, type Draft, type ModelView } from './comment-draft.js';
+import { draftFor, maskForModel, modelPrompt, type Draft, type ModelView } from './comment-draft.js';
 import * as office from './activity.js';
 
 const MAX_PER_RUN = Number(process.env.COMMENTS_PER_RUN ?? 8);
@@ -182,9 +183,9 @@ async function jobFor(c: ViewerComment): Promise<JobLite | undefined> {
 
 async function askModel(c: ViewerComment, title: string, facts: Facts | undefined, u: any, hide: boolean): Promise<ModelView | undefined> {
   try {
-    return await chatLocalJson<ModelView>({ temperature: 0.2, numPredict: 200, ...modelPrompt(c.text, title, facts, u, hide) });
+    return await chatCommentJson<ModelView>({ temperature: 0.2, ...modelPrompt(maskForModel(c.text), title, facts, u, hide) });
   } catch (e: any) {
-    console.warn('[comments] local model unavailable, sorting by rules:', e.message);
+    console.warn('[comments] Gemini and Groq unavailable, sorting by rules:', e.message);
     return undefined;
   }
 }
@@ -219,14 +220,12 @@ async function handle(list: ViewerComment[]): Promise<{ sent: number; waiting: n
   // Newest first: early replies help a Short most. The rest wait for the next hourly run.
   fresh.sort((a, b) => +new Date(b.published_at) - +new Date(a.published_at));
   const now = fresh.slice(0, MAX_PER_RUN);
-  let usedModel = false;
   for (const c of now) {
     const job = await jobFor(c);
     const facts = job?.facts ?? undefined;
     const u = facts ? CATALOG.find((d) => d.id === facts.dataset_id) : undefined;
     const hide = job?.format !== 'SCALE'; // every quiz format: the top of the ranking is the answer
     const model = await askModel(c, job?.packaging?.title ?? '', u ? facts : undefined, u, hide);
-    usedModel ||= !!model;
     const d = draftFor(c.text, u ? facts : undefined, u, model, hide);
     await say(telegramText(c, job, d));
     await q(
@@ -235,7 +234,6 @@ async function handle(list: ViewerComment[]): Promise<{ sent: number; waiting: n
       [c.platform, c.id, c.video_id, job?.id ?? null, c.author, c.text, c.published_at, d.kind, d.action, d.reply ?? null],
     );
   }
-  if (usedModel) await unloadModels(); // free the RAM before the next render
   return { sent: now.length, waiting: fresh.length - now.length };
 }
 

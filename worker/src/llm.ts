@@ -177,18 +177,27 @@ export async function chatJson<T>(o: ChatOpts): Promise<T> {
   throw new Error(errors.join(' | ') || 'no language model configured (LLM_PROVIDERS)');
 }
 
-// The VPS model only, never a hosted API: for data that must stay on the server (viewer comments
-// read through the YouTube API, see privacy.md). OLLAMA_URL first, OLLAMA_FALLBACK_URL if it is down.
-export async function chatLocalJson<T>(o: ChatOpts): Promise<T> {
+// Viewer comments (YouTube and Instagram data, see privacy.md): Gemini first, Groq as backup, never
+// the VPS model or any other provider. Only these two are disclosed as processors on the privacy
+// page, so COMMENT_LLM_PROVIDERS can narrow the list but never add to it.
+export async function chatCommentJson<T>(o: ChatOpts): Promise<T> {
   const errors: string[] = [];
-  for (const base of new Set([config.ollamaUrl, config.ollamaFallbackUrl])) {
-    try {
-      return parseJson<T>(await chatAt(base, o));
-    } catch (e: any) {
-      errors.push(e?.message ?? String(e));
+  const allowed = config.commentProviders.filter((p) => p === 'gemini' || p === 'groq');
+  for (const p of allowed) {
+    for (const h of HOSTED[p]()) {
+      const name = `${h.name}:${h.model}`;
+      if (!h.key || (restingUntil.get(name) ?? 0) > Date.now()) continue;
+      try {
+        const out = parseJson<T>(await askHosted(h, o));
+        used.add(name);
+        return out;
+      } catch (e: any) {
+        console.warn(`[llm] comments: ${name} failed, trying the next: ${e?.message ?? e}`);
+        errors.push(e?.message ?? String(e));
+      }
     }
   }
-  throw new Error(errors.join(' | '));
+  throw new Error(errors.join(' | ') || 'no Gemini or Groq key set');
 }
 
 export function parseJson<T>(text: string): T {
