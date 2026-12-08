@@ -348,6 +348,7 @@ export function replyProblem(reply: string, sheet: string[], comment = '', secre
   if (/\bnot an? (country|place|nation)\b/i.test(reply)) return 'talks about a country nobody named';
   const echoed = slangIn(comment).find((w) => w.length >= 3 && new RegExp(`\\b${w}\\b`, 'i').test(reply));
   if (echoed) return `repeats the slang "${echoed}" instead of answering`;
+  if (/@viewer|\[link\]/i.test(reply)) return 'copies a hidden name or link';
   if (EMOJI.test(reply)) return 'emoji';
   if (TEASER.test(reply)) return 'teaser or promise';
   if (reply.split(/\s+/).length > 45) return 'too long';
@@ -407,7 +408,16 @@ export function openerFor(kind: CommentKind, text: string, countries: number, na
   return pick ? (countries > 1 ? 'Good picks!' : 'Good pick!') : 'Thanks for watching!';
 }
 
-// ---------- the model prompt (local model only: comments are YouTube API data) ----------
+// ---------- the model prompt (Gemini, Groq as backup: see privacy.md) ----------
+
+// What leaves the server is the comment text only. @handles (other viewers' names) and links are
+// masked first (emails too); a masked link still tells the model the comment had one (spam).
+export function maskForModel(text: string): string {
+  return text
+    .replace(/(?:https?:\/\/|www\.)\S+/gi, '[link]')
+    .replace(/[\w.+\-]+@[\w\-]+\.[\w.\-]+/g, '[link]')
+    .replace(/(^|[^\w@])@[\w.\-]{1,60}/g, '$1@viewer');
+}
 
 export function modelPrompt(text: string, title: string, facts: Facts | undefined, u: Unit | undefined, hide = true): { system: string; user: string } {
   const system = [
@@ -418,6 +428,8 @@ export function modelPrompt(text: string, title: string, facts: Facts | undefine
     'Answer what the viewer actually asks, in plain words a 12-year-old gets. If they are confused by the metric or its unit (for example "index points"), explain what the number measures using the Meaning line in FACTS. Never comment on their spelling or words, and never say something is not a country.',
     'The video is a quiz: never reveal or hint which countries are at the top of the ranking, and never say who is highest or first.',
     'reply: only for question or correction, otherwise "". At most 35 words. Start with a short friendly opener ("Good question!"). Use only numbers that appear in FACTS, copied exactly. Name the source as in FACTS. No emoji, no hashtags, no promises of future videos, no final full stop. If FACTS cannot answer it, say what the data shows instead.',
+    'House style (the channel owner\'s own reply, copy its shape, not its numbers): "Good picks! Same World Bank data (2024): $100 buys about $347 worth of US-priced goods in Vietnam, $343 in Madagascar and $302 in Uganda. That\'s 3 to 3.5 times what it buys in the US". Friendly opener, same source with the year in brackets, numbers highest first, one plain comparison. Never argue or defend.',
+    '@viewer and [link] stand for a name and a link that were hidden; never write them in the reply.',
   ].join('\n');
   const user = [
     `VIDEO: ${title}`,

@@ -43,6 +43,8 @@ export const config = {
   ollamaEmbedModel: env.OLLAMA_EMBED_MODEL ?? 'nomic-embed-text',
   // Hosted models, tried in LLM_PROVIDERS order (default: every one with a key, then the VPS model).
   llmProviders: (env.LLM_PROVIDERS ?? 'gemini,groq,ollama').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
+  // Comment drafts: only Gemini and Groq (the processors named in privacy.md).
+  commentProviders: (env.COMMENT_LLM_PROVIDERS ?? 'gemini,groq').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
   geminiKey: env.GEMINI_API_KEY ?? '',
   // A comma list: when one model is busy (Google answers 503 at peak times), the next one is asked.
   geminiModels: list(env.GEMINI_MODEL || 'gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite'),

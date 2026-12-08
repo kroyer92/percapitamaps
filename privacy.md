@@ -1,6 +1,6 @@
 # Per Capita Maps Studio – Privacy Policy
 
-Last updated: 6 November 2026
+Last updated: 8 December 2026
 
 Per Capita Maps Studio ("the tool") is a private tool operated by the owner of the YouTube channel
 "Per Capita Maps" (@PerCapitaMaps). It uploads videos to, and reads analytics for, that one channel only.
@@ -29,11 +29,26 @@ No other data about any other YouTube user or channel is collected.
 
 The data is used only to publish the owner's videos and to show the owner which of their videos perform well,
 for example the median views per video format. Viewer comments are only read to suggest replies to the owner: they are processed on the owner's
-server, shown only to the owner in the tool's private Telegram chat, and never sent to an AI provider or any other service.
+server and shown only to the owner in the tool's private Telegram chat. The owner posts any reply by hand; the tool never posts, likes or deletes comments.
+
+To sort a comment and word a suggested reply, the tool sends the comment text, with any @mentions, links and email
+addresses masked, together with the owner's own video title and the public statistics shown in that video, to one
+AI service acting for the owner as a processor:
+
+- Google's Gemini API ([Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms)). The owner's account is
+  in the European Economic Area, so Google's paid-service data terms apply: prompts and answers are not used to
+  improve Google's products or train its models, and are logged for a limited time only to detect abuse.
+- Groq ([Groq Services Agreement](https://console.groq.com/docs/legal/services-agreement)), only when Gemini is
+  unavailable. Groq does not use inputs or outputs to train any model and keeps them at most 30 days, for
+  reliability and abuse checks only.
+
+The commenter's display name, channel, account ID and profile picture are never sent to either service. The same applies
+to comments on the owner's Instagram Reels, which the tool reads from the owner's own Instagram account. If neither service answers, the comment is sorted on the owner's
+server by fixed rules. Neither service receives any other data from the YouTube API Services.
 
 Weekly review (only when the owner switches it on; off until the YouTube API compliance review is complete): once a week the tool makes a summary of the owner's own video statistics and the metrics derived from them (views, engaged views, average percentage viewed, likes, shares, subscribers gained, per video, with the owner's own video titles). The owner reviews this summary with Anthropic's AI assistant Claude to decide which videos to make next. The summary contains no comments and no information about any viewer. Anthropic's handling of it is described in the [Anthropic Privacy Policy](https://www.anthropic.com/legal/privacy).
 
-Apart from that weekly summary, the data is never sold, shared with third parties, or used for advertising.
+Apart from that weekly summary and the comment text described above, the data is never sold, shared with third parties, or used for advertising.
 
 ## Storage and deletion
 

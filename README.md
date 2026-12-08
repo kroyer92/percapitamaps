@@ -298,10 +298,11 @@ account is marked posted instead of being posted twice.
   number measures (fixed text per dataset in `MEANING`, or built from its title and unit).
 - **Critical or political comments** get "Fair point." and one neutral line on what the map
   counts, no rebuttal. Praise: "Heart it. No reply needed." Spam: remove it.
-- **The model only sorts.** The VPS model (Ollama) labels each comment and may word a reply to a
-  general question; a reply with any number that is not in the video's facts, an emoji or a
-  promise of a future video is thrown away for a fixed one. Comments never go to Gemini or Groq
-  (YouTube API data stays on the server), and rows in `comments` are deleted after 30 days.
+- **The model only sorts.** Gemini (Groq if Gemini is down; `COMMENT_LLM_PROVIDERS`, never the
+  VPS model) labels each comment and may word a reply to a general question; a reply with any number
+  that is not in the video's facts, an emoji or a promise of a future video is thrown away for a fixed
+  one. Only the comment text goes out, with @handles, links and emails masked, never the commenter's
+  name or id (privacy.md). Both down: sorted by fixed rules. Rows in `comments` are deleted after 30 days.
 - **Nothing is posted.** Replies stay manual until the YouTube API audit is approved.
 
 ## Licenses of what it uses
