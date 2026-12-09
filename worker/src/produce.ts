@@ -457,6 +457,31 @@ export async function redoTruePeakFails(): Promise<number[]> {
   return rows.map((r) => r.id);
 }
 
+// Videos the QA gate stopped only because Whisper spells a word another way than the script: "tons"
+// for "tonnes", "C02" for "CO₂" (job #136 on 8 Dec 2026, word error rate 17% with a fine voice).
+// The comparison now treats those as the same word, so each one is rendered and checked again with
+// the same script and voice. Runs at start-up; the new check no longer lists those words, and one
+// with a newer job for its topic is left alone, so this never loops.
+export async function redoSpellingFails(): Promise<number[]> {
+  const rows = await q<{ id: number; question: string }>(
+    `SELECT j.id, t.question FROM jobs j JOIN topics t ON t.id = j.topic_id
+     WHERE j.status = 'render_failed' AND j.render IS NOT NULL
+       AND (j.qa->>'passed')::boolean IS FALSE
+       AND j.updated_at > now() - interval '5 days' AND t.status IN ('producing','idea')
+       AND EXISTS (SELECT 1 FROM jsonb_array_elements(j.qa->'checks') c WHERE c->>'status' = 'fail' AND c->>'name' = 'Voice says the script'
+                   AND c->>'detail' ~ 'said "[^"]*(tonne|metre|litre|c o)')
+       AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(j.qa->'checks') c WHERE c->>'status' = 'fail' AND c->>'name' <> 'Voice says the script')
+       AND NOT EXISTS (SELECT 1 FROM jobs j2 WHERE j2.topic_id = j.topic_id AND j2.id > j.id)
+     ORDER BY j.id`);
+  for (const r of rows) {
+    await q(`UPDATE jobs SET status = 'rendering', updated_at = now() WHERE id = $1`, [r.id]);
+    await q(`UPDATE topics SET status = 'producing' WHERE id = (SELECT topic_id FROM jobs WHERE id = $1)`, [r.id]);
+    await say(`🔁 Job #${r.id} (${esc(r.question)}) was stopped because the speech check read "tons" and "CO2" as wrong words. That is fixed, so I am checking it again now. Nothing to do.`);
+    queue.add(`re-check #${r.id} (speech spelling)`, async () => { await renderAndPreview(r.id, true); });
+  }
+  return rows.map((r) => r.id);
+}
+
 export async function cleanupOldRenders(): Promise<void> {
   const old = await q<{ id: number }>(
     `SELECT id FROM jobs WHERE status IN ('published','rejected','render_failed','needs_human','dead_letter','test') AND updated_at < now() - interval '14 days' AND video_path IS NOT NULL`);

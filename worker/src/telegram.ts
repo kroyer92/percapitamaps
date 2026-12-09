@@ -6,8 +6,24 @@ const api = (method: string) => `https://api.telegram.org/bot${config.telegramTo
 
 export type Keyboard = { text: string; callback_data: string }[][];
 
+// "fetch failed" alone says nothing (job #137's preview, 9 Dec 2026); add the low-level reason
+// (ECONNRESET, EAI_AGAIN, UND_ERR_SOCKET...) and how long it ran, so the next one can be told apart
+// from a busy server. The token is in the URL, so the URL itself is never shown.
+async function callApi(method: string, init: RequestInit): Promise<Response> {
+  const started = Date.now();
+  try {
+    return await fetch(api(method), init);
+  } catch (e: any) {
+    const c = e?.cause;
+    const why = c ? [c.code, c.message].filter(Boolean).join(' ') : '';
+    const err: any = new Error(`${e?.message ?? e}${why ? ` (${why})` : ''} after ${Math.round((Date.now() - started) / 1000)} s`);
+    err.name = e?.name;
+    throw err;
+  }
+}
+
 export async function tg<T = any>(method: string, params: Record<string, unknown> = {}, timeoutMs = 60_000): Promise<T> {
-  const res = await fetch(api(method), {
+  const res = await callApi(method, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -145,7 +161,7 @@ async function sendMedia(
     for (const [k, v] of Object.entries(extra)) form.set(k, v);
     if (keyboard) form.set('reply_markup', JSON.stringify({ inline_keyboard: keyboard }));
     form.set(field, await fs.openAsBlob(file), name);
-    const res = await fetch(api(method), { method: 'POST', body: form, signal: AbortSignal.timeout(timeoutMs) });
+    const res = await callApi(method, { method: 'POST', body: form, signal: AbortSignal.timeout(timeoutMs) });
     return (await res.json()) as any;
   };
   let json = await post(true);
