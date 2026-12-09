@@ -82,6 +82,16 @@ export async function transcribe(audio: string, timeoutMs = 10 * 60_000): Promis
   return lastJsonLine<{ words: Word[] }>(stdout).words;
 }
 
+// British and American spellings of the same spoken word. The script writes "tonnes" and
+// "kilometres"; Whisper often writes "tons" and "kilometers". Job #136 (8 Dec 2026) failed QA on
+// five "tonnes"/"tons" pairs while the voice was fine.
+const SAME_WORD: Record<string, string> = {
+  tonnes: 'tons', tonne: 'ton', metres: 'meters', metre: 'meter', kilometres: 'kilometers', kilometre: 'kilometer',
+  centimetres: 'centimeters', centimetre: 'centimeter', millimetres: 'millimeters', millimetre: 'millimeter',
+  litres: 'liters', litre: 'liter', programme: 'program', programmes: 'programs', centre: 'center', centres: 'centers',
+  defence: 'defense', labour: 'labor', grey: 'gray',
+};
+
 // Word error rate between what the script says and what Whisper heard, plus the mismatches
 // ("said X, heard Y"), so a failed check shows what went wrong.
 export function wordDiff(expected: string, heard: string): { wer: number; mistakes: string[] } {
@@ -89,7 +99,11 @@ export function wordDiff(expected: string, heard: string): { wer: number; mistak
   // four"), and the script's numbers are already checked against the data elsewhere.
   const NUMBER = /^(\d+|point|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion)$/;
   // "dollars" goes too: Whisper writes "$2,760 dollars" for "2,760 dollars", so it would count twice.
-  const norm = (s: string) => speakable(s).toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((w) => w && !NUMBER.test(w) && !/^dollars?$/.test(w));
+  const norm = (s: string) => speakable(s).toLowerCase().replace(/₂/g, '2')
+    // The voice reads "CO₂" as "C O 2"; Whisper writes it "CO2", "C02" or "CO two". All the same word.
+    .replace(/\bc[\s-]?[o0][\s-]?(?:2|two)\b/g, ' co2 ')
+    .replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((w) => w && !NUMBER.test(w) && !/^dollars?$/.test(w))
+    .map((w) => SAME_WORD[w] ?? w);
   const a = norm(expected);
   const b = norm(heard);
   const d: number[][] = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
