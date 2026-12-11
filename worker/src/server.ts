@@ -18,7 +18,7 @@ import { alert, say, esc } from './telegram.js';
 import { run } from './lib/proc.js';
 import * as office from './activity.js';
 import { studio } from './studio.js';
-import { checkComments } from './comments.js';
+import { commentsWatchdog, runCommentsCheck } from './comments.js';
 import { linkLongform, longformThumbFailed, makeLongform, retryStuckUploads, sendRelatedWhenPublic, weeklyDue } from './longform/make.js';
 import { nationSite, nationHousekeeping } from './nation/site.js';
 import { nationTick } from './nation/make.js';
@@ -127,20 +127,12 @@ app.post('/analytics/channel', async (req, res) => {
 });
 app.post('/report/weekly', async (_req, res) => res.json({ text: await weeklyReport() }));
 
-// WF6: new viewer comments. Answers at once; the drafts arrive in Telegram. Runs in the work queue
-// because it may use the VPS model, which must not overlap a render.
+// WF6: new viewer comments. Answers at once; the drafts arrive in Telegram. Runs beside the render
+// lane (comments use Gemini/Groq since PR #58, not the VPS model), one check at a time.
 app.post('/comments/youtube', (req, res) => {
   const body = req.body ?? {};
-  if (queue.status().waiting.includes('comments')) return res.status(202).json({ queued: false, reason: 'a check is already waiting' });
-  queue.add('comments', async () => {
-    try {
-      await checkComments(body);
-    } catch (e: any) {
-      console.error('[comments] failed:', e);
-      await alert(`Comment check failed: ${e.message}`);
-    }
-  });
-  res.status(202).json({ queued: true, threads: Array.isArray(body.threads) ? body.threads.length : 0 });
+  const state = runCommentsCheck(body);
+  res.status(202).json({ queued: true, state, threads: Array.isArray(body.threads) ? body.threads.length : 0 });
 });
 
 // The office page (Caddy puts it at STUDIO_DOMAIN behind a password).
@@ -212,6 +204,9 @@ setInterval(async () => {
     console.error('[longform] weekly check', e.message);
   }
 }, 10 * 60_000);
+
+// Instagram comments even when WF6 is down, and a daily note while it stays down (comments.ts).
+setInterval(() => { commentsWatchdog().catch((e) => console.error('[comments watchdog]', e.message)); }, 15 * 60_000);
 
 // Scheduled Shorts being swapped for a new render (replace.ts).
 setInterval(() => { replaceTick().catch((e) => console.error('[replace]', e.message)); }, 2 * 60_000);

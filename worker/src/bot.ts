@@ -10,6 +10,7 @@ import { approve, linkVideo, parseVideoId, setIgToken, instagramDue } from './pu
 import { queueFollowup } from './followups.js';
 import { requestReplacement } from './replace.js';
 import { fmtIn } from './lib/time.js';
+import { commentsStatus } from './comments.js';
 import { setTune } from './tune.js';
 import { approveLongform, linkLongform, makeLongform, rejectLongform } from './longform/make.js';
 import { THEMES } from './longform/themes.js';
@@ -56,6 +57,7 @@ async function status(): Promise<string> {
     `Topic ideas waiting: ${ideas?.n ?? 0} (argue-about slot: ${hot?.n ?? 0})`,
     `Winner scan: ${scan?.winners?.length ? `${scan.winners.length} winning map Shorts found ${fmtIn(new Date(scan.at), config.localTz)}` : (await researchKey()) ? 'runs with the next idea search' : 'off until you send /ytkey'}`,
     `Working on: ${qs.running.join(', ') || 'nothing'}${qs.waiting.length ? ` (then ${qs.waiting.join(', ')})` : ''}`,
+    await commentsStatus(config.localTz, fmtIn),
     `Upcoming slots: ${slots.map((s) => `#${s.id} ${fmtIn(new Date(s.slot_at), config.localTz)}`).join(', ') || 'none booked'}`,
   ].join('\n');
 }
