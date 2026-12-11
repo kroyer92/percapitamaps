@@ -269,6 +269,7 @@ const MEANING: Record<string, string> = {
   owid_median_income: 'Half the people live on less than this per day, after taxes and benefits, in dollars adjusted for local prices',
   owid_extreme_poverty: "It's the share of people living on less than $3 a day, in dollars adjusted for local prices",
   owid_productivity: "It's how much a worker produces in one hour of work, on average, in dollars adjusted for local prices",
+  wb_birth_rate: "It's how many babies are born in a year for every 1,000 people living there, men and children included",
   wb_fertility: "It's how many children a woman would have on average over her life at today's birth rates. About 2.1 keeps a population stable",
   wb_tertiary: "It's everyone enrolled in college or university as a share of the people at college age. It can pass 100% because older students count too",
   wb_mobile_subs: "It's active mobile phone subscriptions per 100 people. It can pass 100 because many people have more than one SIM card",
@@ -297,7 +298,36 @@ export function meaningReply(facts: Facts, u: Unit): string {
   return finish(`Good question! ${metricMeaning(facts, u)}. The data is from ${shortSource(u.sourceName)} (${facts.year_text})`);
 }
 
+// For a remark that does maths with the number: what it counts, and the median the video showed,
+// as "1 in N" when the unit is per 1,000 people.
+export function mathsReply(facts: Facts, u: Unit): string {
+  const oneIn = oneInLine(facts);
+  return finish(`Thanks for watching! ${metricMeaning(facts, u)}. Same ${shortSource(u.sourceName)} data (${facts.year_text}): the world median is ${facts.world_median}${oneIn ? `${/^[\d.,]+$/.test(facts.world_median.trim()) ? ' per 1,000' : ''}, ${oneIn}` : ''}`);
+}
+
+// "about 1 in 54 people a year" for a per-1,000-people median, else undefined.
+export function oneInLine(facts: Facts): string | undefined {
+  if (!/per 1,?000 people/i.test(facts.unit) || facts.bottom_tie?.median_at_floor) return undefined;
+  const v = Number(String(facts.world_median).replace(/,/g, '').match(/\d+(?:\.\d+)?/)?.[0]);
+  if (!v || v <= 0 || v >= 1000) return undefined;
+  return `about 1 in ${Math.round(1000 / v)} people a year`;
+}
+
 // ---------- sorting a comment without the model ----------
+
+// Political bait about groups of people ("end all aid to Africa if they can't keep it in their
+// pants"). Niko doesn't argue or defend, and "Fair point." would read as agreeing, so no reply.
+export function isBait(text: string): boolean {
+  const t = plainText(text).toLowerCase();
+  return /\b(aid|welfare|handouts?|taxpayers?|pants|breed(ing|ers?)?|immigra\w*|migrants?|deport\w*|invaders?|third[- ]world|shithole\w*|savages?|primitive|race|racis\w*|religio\w*|islam\w*|muslims?|jews?|christians?|colonis\w*|coloniz\w*)\b/.test(t);
+}
+
+// A remark that does maths with the video's number ("that's basically 1 in 34 people"): it
+// deserves a reply that says what the number counts, not just a heart.
+export function doesMaths(text: string): boolean {
+  const t = plainText(text).toLowerCase();
+  return /\d/.test(t) && /\b\d[\d,.]*\s*(in|out of|per)\s*\d|\bbasically\b|\bmeans\b|\bpercent\b|%/.test(t);
+}
 
 export function guessKind(text: string): CommentKind {
   const t = plainText(text).toLowerCase();
@@ -325,7 +355,7 @@ export function factSheet(facts: Facts, u: Unit, hide = true): string[] {
     `Meaning: ${metricMeaning(facts, u)}`,
     tie?.median_at_floor
       ? `Only ${tie.above} of ${n} countries are above ${tie.display} (so there is no meaningful median)`
-      : `World median: ${facts.world_median}`,
+      : `World median: ${facts.world_median}${oneInLine(facts) ? ` (${oneInLine(facts)})` : ''}`,
     ...(tie ? [`${tie.count} countries are tied at ${tie.display}: none of them is "last" and their rank numbers mean nothing; never call one of them last or lowest or give its rank`] : []),
     ...(hide ? [`#1 to #${HIDDEN_TOP}: secret (the answer to the video's question). Never name, hint at or rank them`] : []),
     ...facts.ranking.slice(from, from + 5).map((r) => `#${r.rank} ${r.name}: ${r.display}`),
@@ -373,6 +403,7 @@ export function draftFor(text: string, facts: Facts | undefined, u: Unit | undef
   const heart: Draft = { kind, countries: isos, action: 'Heart it. No reply needed.' };
 
   if (kind === 'spam') return { kind, countries: isos, action: 'Spam: remove it (⋮ → Remove). No reply.' };
+  if (kind !== 'question' && isBait(text)) return { kind: 'critical', countries: isos, action: 'Political bait: no reply and no heart. Leave it.' };
   if (!facts || !u) {
     // Nothing to check numbers against, so no numbers.
     if (kind === 'critical') return { kind, countries: isos, reply: 'Fair point', action: 'Reply with this' };
@@ -387,11 +418,13 @@ export function draftFor(text: string, facts: Facts | undefined, u: Unit | undef
     const reply = countryReply(facts, u, isos, opener, hide);
     if (reply) return { kind, countries: isos, reply, action: 'Reply with this' };
   }
-  if (kind === 'question' || kind === 'correction') {
+  const maths = (kind === 'other' || kind === 'praise') && doesMaths(text);
+  if (kind === 'question' || kind === 'correction' || maths) {
     const sheet = factSheet(facts, u, hide);
     const m = model?.reply ? finish(model.reply) : '';
     if (m && !replyProblem(m, sheet, text, hiddenRows(facts, hide).map((r) => r.name))) return { kind, countries: isos, reply: m, action: 'Reply with this' };
     if (kind === 'correction') return { kind, countries: isos, reply: metricLine(facts, u), action: 'Reply with this' };
+    if (maths) return { kind, countries: isos, reply: mathsReply(facts, u), action: 'Reply with this' };
     return { kind, countries: isos, reply: sourceReply(facts, u), action: 'Reply with this' };
   }
   return heart;
@@ -427,7 +460,7 @@ export function modelPrompt(text: string, title: string, facts: Facts | undefine
     'Viewers write internet slang and short forms: read them as meant (fym, wdym and wym = "what do you mean", idk = "I don\'t know", ngl = "not gonna lie", tbh = "to be honest", rn = "right now", u = "you"). Slang is never a country or a name, and the COMMENT line below already has it written out.',
     'Answer what the viewer actually asks, in plain words a 12-year-old gets. If they are confused by the metric or its unit (for example "index points"), explain what the number measures using the Meaning line in FACTS. Never comment on their spelling or words, and never say something is not a country.',
     'The video is a quiz: never reveal or hint which countries are at the top of the ranking, and never say who is highest or first.',
-    'reply: only for question or correction, otherwise "". At most 35 words. Start with a short friendly opener ("Good question!"). Use only numbers that appear in FACTS, copied exactly. Name the source as in FACTS. No emoji, no hashtags, no promises of future videos, no final full stop. If FACTS cannot answer it, say what the data shows instead.',
+    'reply: only for question or correction, or a remark that does maths with the video\'s number (for example "that\'s 1 in 34 people"); otherwise "". At most 35 words. Start with a short friendly opener ("Good question!"). Use only numbers that appear in FACTS, copied exactly. Name the source as in FACTS. No emoji, no hashtags, no promises of future videos, no final full stop. If FACTS cannot answer it, say what the data shows instead.',
     'House style (the channel owner\'s own reply, copy its shape, not its numbers): "Good picks! Same World Bank data (2024): $100 buys about $347 worth of US-priced goods in Vietnam, $343 in Madagascar and $302 in Uganda. That\'s 3 to 3.5 times what it buys in the US". Friendly opener, same source with the year in brackets, numbers highest first, one plain comparison. Never argue or defend.',
     '@viewer and [link] stand for a name and a link that were hidden; never write them in the reply.',
   ].join('\n');

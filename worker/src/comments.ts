@@ -12,7 +12,7 @@ import { one, q, getSetting, setSetting } from './db.js';
 import type { Facts } from './facts.js';
 import { chatCommentJson } from './llm.js';
 import { ig, igToken, igTokenDead, IG_TOKEN_STEPS } from './publish.js';
-import { esc, say } from './telegram.js';
+import { alert, esc, say } from './telegram.js';
 import { draftFor, maskForModel, modelPrompt, type Draft, type ModelView } from './comment-draft.js';
 import * as office from './activity.js';
 
@@ -80,6 +80,10 @@ export function unansweredYoutube(p: YtPayload): ViewerComment[] {
 
 let igUsername: string | undefined;
 
+// What the last check saw, for /status and the watchdog below (setting 'comments_last_run').
+export interface CommentsRun { at: string; youtube: boolean; ig_reels: number; ig_read: number; ig_errors: number; unanswered: number; sent: number }
+let igSeen = { reels: 0, read: 0, errors: 0 };
+
 // Meta's answer when the token may not read comments ((#10) / (#200) / "permission").
 export function igPermissionError(msg: string): boolean {
   return /\(#(10|200|190)\)|permission|scope|not authorized/i.test(msg);
@@ -132,6 +136,7 @@ export function unansweredInstagram(mediaId: string, permalink: string, data: an
 }
 
 async function instagramComments(): Promise<ViewerComment[]> {
+  igSeen = { reels: 0, read: 0, errors: 0 };
   if (!config.instagramToken || !config.instagramUserId) return [];
   const token = await igToken();
   const out: ViewerComment[] = [];
@@ -156,6 +161,7 @@ async function instagramComments(): Promise<ViewerComment[]> {
       console.warn(`[comments] Instagram media ${m.id}:`, e.message);
     }
   }
+  igSeen = { reels: media.length, read, errors: errors.length };
   console.log(`[comments] Instagram: ${media.length} Reels, ${read} read, ${out.length} unanswered, ${errors.length} errors`);
   if (read > 0 || !errors.length) {
     await setSetting('ig_comments_error', null);
@@ -239,9 +245,68 @@ async function handle(list: ViewerComment[]): Promise<{ sent: number; waiting: n
 
 export async function checkComments(p: YtPayload): Promise<{ sent: number; waiting: number }> {
   await purge();
+  const youtube = Array.isArray(p.threads);
   const list = [...unansweredYoutube(p), ...(await instagramComments())];
   const r = await handle(list);
+  const run: CommentsRun = { at: new Date().toISOString(), youtube, ig_reels: igSeen.reels, ig_read: igSeen.read, ig_errors: igSeen.errors, unanswered: list.length, sent: r.sent };
+  await setSetting('comments_last_run', run);
+  if (youtube) await setSetting('comments_last_wf6', run.at);
   if (r.sent) office.finished('analyst', `Drafted replies to ${r.sent} comment${r.sent === 1 ? '' : 's'}`);
   console.log(`[comments] ${list.length} unanswered, ${r.sent} sent to Telegram, ${r.waiting} waiting for the next run`);
   return r;
+}
+
+// One check at a time, outside the render lane: since 8 Dec (PR #58) comments use Gemini/Groq, not
+// the VPS model, so they no longer have to wait behind a render. A call during a check runs once
+// right after it, with the newest payload.
+let checking = false;
+let next: YtPayload | undefined;
+export function runCommentsCheck(p: YtPayload): 'started' | 'queued' {
+  if (checking) {
+    // A later WF6 payload replaces a waiting watchdog one, never the other way round.
+    if (!next || Array.isArray(p.threads)) next = p;
+    return 'queued';
+  }
+  checking = true;
+  void (async () => {
+    let payload: YtPayload | undefined = p;
+    while (payload) {
+      try {
+        await checkComments(payload);
+      } catch (e: any) {
+        console.error('[comments] failed:', e);
+        await alert(`Comment check failed: ${e.message}`);
+      }
+      payload = next;
+      next = undefined;
+    }
+    checking = false;
+  })();
+  return 'started';
+}
+
+// Instagram comments were read only when WF6 (n8n, YouTube) called in, so a stopped or failing WF6
+// silently stopped the Instagram drafts too (11 Dec 2026: two birth-rate Reel comments got none).
+// Now the worker reads Instagram itself when no check ran for 75 minutes, and says once a day when
+// WF6 has not called for 3 hours, so missing drafts are never silent again.
+export async function commentsWatchdog(): Promise<void> {
+  const last = await getSetting<CommentsRun | null>('comments_last_run');
+  const age = last ? Date.now() - +new Date(last.at) : Infinity;
+  if (age > 75 * 60_000 && !checking) runCommentsCheck({});
+  const wf6 = await getSetting<string | null>('comments_last_wf6');
+  if (!wf6 || Date.now() - +new Date(wf6) < 3 * 3_600_000) return;
+  const warned = await getSetting<string | null>('comments_wf6_warned');
+  if (warned && Date.now() - +new Date(warned) < 86_400_000) return;
+  await setSetting('comments_wf6_warned', new Date().toISOString());
+  await say([
+    '⚠️ <b>YouTube comment drafts stopped.</b> n8n has not sent comments since ' + esc(new Date(wf6).toISOString().slice(0, 16).replace('T', ' ')) + ' UTC. Instagram drafts still come (the worker reads those itself now).',
+    'Fix: open n8n → <b>WF6 Comments</b> → Executions, open the last red run. If a YouTube node says the credential expired, open that credential, tap <b>Reconnect</b>, sign in with the channel account, then set WF6 Active.',
+  ].join('\n'));
+}
+
+export async function commentsStatus(tz: string, fmt: (d: Date, tz: string) => string): Promise<string> {
+  const r = await getSetting<CommentsRun | null>('comments_last_run');
+  if (!r) return 'Comment drafts: no check yet';
+  const ig = r.ig_reels ? `Instagram ${r.ig_read}/${r.ig_reels} Reels read${r.ig_errors ? `, ${r.ig_errors} errors` : ''}` : 'Instagram not read';
+  return `Comment drafts: last check ${fmt(new Date(r.at), tz)} (${r.youtube ? 'YouTube + ' : 'no YouTube, '}${ig}; ${r.sent} drafted)`;
 }
