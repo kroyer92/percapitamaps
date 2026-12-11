@@ -296,12 +296,17 @@ account is marked posted instead of being posted twice.
   wdym = "what do you mean", idk, ngl, tbh…), so they are never taken for a name. "What do you
   mean by index points", "what is HDI" or "I'm so confused" get a plain explanation of what the
   number measures (fixed text per dataset in `MEANING`, or built from its title and unit).
+- **Every question gets an answer.** A comment with two questions ("is it per capita or per
+  country? and what does ONLY rank 10 mean?") gets one line for each, in the order asked: "per
+  person, not per country or per area", what the rank strip opening ("America? Only 10th") was
+  about with that country's real rank and value, and any named country's numbers. A question no
+  rule can answer uses the model's checked reply, which is told to answer every question.
 - **Critical or political comments** get "Fair point." and one neutral line on what the map
   counts, no rebuttal. Praise: "Heart it. No reply needed." Spam: remove it.
 - **The model only sorts.** Gemini (Groq if Gemini is down; `COMMENT_LLM_PROVIDERS`, never the
   VPS model) labels each comment and may word a reply to a general question; a reply with any number
   that is not in the video's facts, an emoji or a promise of a future video is thrown away for a fixed
-  one. Only the comment text goes out, with @handles, links and emails masked, never the commenter's
+  one. Only the comment text (plus the video's own opening line) goes out, with @handles, links and emails masked, never the commenter's
   name or id (privacy.md). Both down: sorted by fixed rules. Rows in `comments` are deleted after 30 days.
 - **Nothing is posted.** Replies stay manual until the YouTube API audit is approved.
 

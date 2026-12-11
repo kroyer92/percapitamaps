@@ -13,7 +13,8 @@ import type { Facts } from './facts.js';
 import { chatCommentJson } from './llm.js';
 import { ig, igToken, igTokenDead, IG_TOKEN_STEPS } from './publish.js';
 import { alert, esc, say } from './telegram.js';
-import { draftFor, maskForModel, modelPrompt, type Draft, type ModelView } from './comment-draft.js';
+import { draftFor, maskForModel, modelPrompt, type Draft, type ModelView, type VideoText } from './comment-draft.js';
+import type { Script } from './validate.js';
 import * as office from './activity.js';
 
 const MAX_PER_RUN = Number(process.env.COMMENTS_PER_RUN ?? 8);
@@ -29,7 +30,7 @@ export interface ViewerComment {
   link: string;
 }
 
-interface JobLite { id: number; facts: Facts | null; packaging: { title?: string } | null; format: string }
+interface JobLite { id: number; facts: Facts | null; packaging: { title?: string } | null; format: string; script: Script | null }
 
 // ---------- YouTube (from WF6) ----------
 
@@ -184,12 +185,19 @@ async function instagramComments(): Promise<ViewerComment[]> {
 
 async function jobFor(c: ViewerComment): Promise<JobLite | undefined> {
   const col = c.platform === 'youtube' ? 'youtube_video_id' : 'ig_media_id';
-  return one<JobLite>(`SELECT id, facts, packaging, format FROM jobs WHERE ${col} = $1`, [c.video_id]);
+  return one<JobLite>(`SELECT id, facts, packaging, format, script FROM jobs WHERE ${col} = $1`, [c.video_id]);
 }
 
-async function askModel(c: ViewerComment, title: string, facts: Facts | undefined, u: any, hide: boolean): Promise<ModelView | undefined> {
+// What the video showed: its rank strip opening and its on-screen lines, so a reply can explain them.
+function videoText(job: JobLite | undefined): VideoText | undefined {
+  const s = job?.script;
+  if (!s) return undefined;
+  return { opening: s.opening, lines: (s.beats ?? []).map((b) => (b.on_screen || b.vo || '').trim()).filter(Boolean) };
+}
+
+async function askModel(c: ViewerComment, title: string, facts: Facts | undefined, u: any, hide: boolean, video?: VideoText): Promise<ModelView | undefined> {
   try {
-    return await chatCommentJson<ModelView>({ temperature: 0.2, ...modelPrompt(maskForModel(c.text), title, facts, u, hide) });
+    return await chatCommentJson<ModelView>({ temperature: 0.2, ...modelPrompt(maskForModel(c.text), title, facts, u, hide, video) });
   } catch (e: any) {
     console.warn('[comments] Gemini and Groq unavailable, sorting by rules:', e.message);
     return undefined;
@@ -231,8 +239,9 @@ async function handle(list: ViewerComment[]): Promise<{ sent: number; waiting: n
     const facts = job?.facts ?? undefined;
     const u = facts ? CATALOG.find((d) => d.id === facts.dataset_id) : undefined;
     const hide = job?.format !== 'SCALE'; // every quiz format: the top of the ranking is the answer
-    const model = await askModel(c, job?.packaging?.title ?? '', u ? facts : undefined, u, hide);
-    const d = draftFor(c.text, u ? facts : undefined, u, model, hide);
+    const video = videoText(job);
+    const model = await askModel(c, job?.packaging?.title ?? '', u ? facts : undefined, u, hide, video);
+    const d = draftFor(c.text, u ? facts : undefined, u, model, hide, video);
     await say(telegramText(c, job, d));
     await q(
       `INSERT INTO comments (platform, id, video_id, job_id, author, text, published_at, kind, action, reply)

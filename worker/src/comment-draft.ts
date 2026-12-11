@@ -9,6 +9,7 @@ import en from 'i18n-iso-countries/langs/en.json' with { type: 'json' };
 import { bottomTieOf, type Facts, type RankRow } from './facts.js';
 import type { CatalogEntry } from './data/catalog.js';
 import { countryName } from './data/countries.js';
+import type { Opening } from '../remotion/types.js';
 
 countries.registerLocale(en as any);
 
@@ -346,7 +347,7 @@ const cleanNum = (s: string) => s.replace(/,/g, '').replace(/\.0+$/, '');
 
 // Every number the reply may use: the lines in the fact sheet the model was shown.
 // With `hide`, the top of the ranking is left out, so the model can't give the answer away.
-export function factSheet(facts: Facts, u: Unit, hide = true): string[] {
+export function factSheet(facts: Facts, u: Unit, hide = true, opening?: Opening): string[] {
   const n = facts.countries_count || facts.ranking.length;
   const tie = tieOf(facts);
   const from = hide ? HIDDEN_TOP : 0;
@@ -363,6 +364,8 @@ export function factSheet(facts: Facts, u: Unit, hide = true): string[] {
   ];
   const usa = facts.ranking.find((r) => r.iso3 === 'USA');
   if (usa && usa.rank > from + 5 && usa.rank <= n - 3) lines.push(`#${usa.rank} United States: ${usa.display}`);
+  const anchor = opening && facts.ranking.find((r) => r.iso3 === opening.iso);
+  if (anchor) lines.push(`Opening: the video starts on ${anchor.name} with "Only ${ordinal(anchor.rank)}" and a big #${anchor.rank} badge: ${anchor.name} is #${anchor.rank} at ${anchor.display}, lower than many viewers expect. "Only ${ordinal(anchor.rank)}" and "rank ${anchor.rank}" mean this, never the answer`);
   return lines;
 }
 
@@ -391,10 +394,101 @@ export function replyProblem(reply: string, sheet: string[], comment = '', secre
 
 export interface ModelView { kind?: string; countries?: string[]; reply?: string }
 
+// What the video itself showed, so a reply can explain its own words ("what does ONLY rank 10 mean").
+export interface VideoText { opening?: Opening; lines?: string[] }
+
+// ---------- answering every question in a comment ----------
+
+// The separate questions in a comment: "Why don't you say if it's per capita? And what does ONLY
+// rank 10 mean???" is two. A comment with no question sentence counts as one.
+export function questionsIn(text: string): string[] {
+  const t = plainText(text);
+  const pieces = t.split(/(?<=[?!.])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
+  const qs = pieces.filter((x) => /\?/.test(x) || /^(and |but |so |also |plus )?(what|how|why|where|which|who|when|is|are|does|do|did|can|could|would|should|will|isn't|aren't|don't|doesn't)\b/i.test(x) || asksMeaning(x));
+  return qs.length ? qs : [t];
+}
+
+// "Is it per capita or per country or per square mile?": which kind of number the map shows.
+export function asksPerWhat(text: string): boolean {
+  const t = plainText(text).toLowerCase();
+  return /\bper\s?(capita|person|head|people|country|countries|square|sq|km|mile|area)\b|\bpercountry\b|\btotal or\b|\bor (in )?total\b|\bin total\b/.test(t);
+}
+
+// "What does ONLY rank 10 mean", "why only 10th", "#10?": the viewer asks about the rank strip
+// opening ("America? Only 10th"), which names a famous country's place, not the answer.
+export function asksAboutOpening(text: string, o?: Opening): boolean {
+  if (!o) return false;
+  const t = plainText(text).toLowerCase();
+  const rank = new RegExp(`(^|[^\\d.,])#?${o.rank}(st|nd|rd|th)?(?![\\d.,]*\\d)`);
+  if (!rank.test(t)) return false;
+  return /\bonly\b/.test(t) || /(#|\brank(ed)?|\bplace|\bnumber|\bspot)\s*\d/.test(t) || new RegExp(`\\b${ordinal(o.rank)}\\b`).test(t);
+}
+
+// "the US" and "the UK" read naturally mid-sentence; other countries by name.
+const inSentence = (iso: string, name: string) => (iso === 'USA' ? 'the US' : iso === 'GBR' ? 'the UK' : name);
+
+// What the opening's "Only 10th" means: the famous country it starts on, and its real place.
+export function openingLine(facts: Facts, u: Unit, o: Opening): string | undefined {
+  const r = facts.ranking.find((x) => x.iso3 === o.iso);
+  if (!r) return undefined;
+  const n = facts.countries_count || facts.ranking.length;
+  return `"Only ${ordinal(o.rank)}" is about ${inSentence(r.iso3, r.name)}: many people expect it at the very top, but it is ${ordinal(r.rank)} of ${n} countries at ${valueText(r, u)}`;
+}
+
+// The plain answer to "per capita or per country?", when the title or unit says it.
+function perWhatLine(facts: Facts, u: Unit): string {
+  const per = facts.title.match(/\bper (person|capita|worker|woman)\b/i)?.[0] ?? facts.unit.match(/\bper (person|1,?000 people|100 people|woman|worker)\b/i)?.[0];
+  if (!per) return metricMeaning(facts, u);
+  return `It's ${per.toLowerCase()}, not per country or per area: ${lowerFirst(facts.title)}, in ${facts.unit}`;
+}
+
+type Part = 'meaning' | 'perwhat' | 'opening' | 'countries';
+
+// One answer per question, from fixed text and the video's own numbers. `open` counts the
+// questions no rule could answer (those need the model's reply).
+export function questionParts(text: string, isos: string[], video?: VideoText): { parts: Part[]; open: number; count: number } {
+  const qs = questionsIn(text);
+  const parts = new Set<Part>();
+  let open = 0;
+  for (const s of qs) {
+    if (asksAboutOpening(s, video?.opening)) parts.add('opening');
+    else if (asksPerWhat(s)) parts.add('perwhat');
+    else if (asksMeaning(s)) parts.add('meaning');
+    else if (findCountries(s, true).length) parts.add('countries');
+    else open++;
+  }
+  // Countries named outside the question sentences ("Denmark here. Why so low?") still get their
+  // numbers, unless the only one is the country the opening is about and that is already explained.
+  const others = isos.filter((iso) => !(parts.has('opening') && iso === video?.opening?.iso));
+  if (others.length && !parts.has('countries')) {
+    parts.add('countries');
+    if (open) open--;
+  }
+  if (parts.has('perwhat')) parts.delete('meaning');
+  return { parts: [...parts], open, count: qs.length };
+}
+
+// The reply that answers each question in turn, in Niko's style.
+export function combinedReply(facts: Facts, u: Unit, isos: string[], parts: Part[], count: number, opening: Opening | undefined, hide: boolean, opener: string): string | undefined {
+  const lines: string[] = [];
+  if (parts.includes('perwhat')) lines.push(perWhatLine(facts, u));
+  if (parts.includes('meaning')) lines.push(metricMeaning(facts, u));
+  if (parts.includes('opening') && opening) {
+    const l = openingLine(facts, u, opening);
+    if (l) lines.push(l);
+  }
+  const shownIsos = isos.filter((iso) => !(parts.includes('opening') && iso === opening?.iso));
+  const country = parts.includes('countries') && shownIsos.length ? countryReply(facts, u, shownIsos, '', hide) : undefined;
+  if (!lines.length && !country) return undefined;
+  const head = count > 1 && opener === 'Good question!' ? 'Good questions!' : opener;
+  const source = country ? '' : `. The data is from ${shortSource(u.sourceName)} (${facts.year_text})`;
+  return finish(`${head} ${[...lines, ...(country ? [country] : [])].join('. ')}${source}`);
+}
+
 // Puts the deterministic country lookup, the model's view (if any) and the facts together into
 // the one action Niko takes. `facts` is missing when the video isn't linked to a job.
 // `hide` keeps the top of the ranking out of every reply (all quiz formats; false only for SCALE).
-export function draftFor(text: string, facts: Facts | undefined, u: Unit | undefined, model?: ModelView, hide = true): Draft {
+export function draftFor(text: string, facts: Facts | undefined, u: Unit | undefined, model?: ModelView, hide = true, video?: VideoText): Draft {
   const meaning = asksMeaning(text);
   let kind: CommentKind = KINDS.includes(model?.kind as CommentKind) ? (model!.kind as CommentKind) : guessKind(text);
   if (meaning && (kind === 'other' || kind === 'praise')) kind = 'question';
@@ -410,6 +504,26 @@ export function draftFor(text: string, facts: Facts | undefined, u: Unit | undef
     return heart;
   }
   if (kind === 'critical') return { kind, countries: isos, reply: metricLine(facts, u), action: 'Reply with this' };
+  // A question comment gets every question answered (11 Dec 2026: "per capita or per country?" AND
+  // "what does ONLY rank 10 mean" got only the first answered). Fixed text and the video's own
+  // numbers where a rule knows the answer; the model's checked reply when a question is left over.
+  if (kind === 'question') {
+    const q = questionParts(text, isos, video);
+    const winner = facts.ranking.find((r) => r.rank === 1)?.iso3;
+    const opener = q.parts.length === 1 && q.parts[0] === 'countries'
+      ? openerFor(kind, text, isos.length, !!winner && isos.includes(winner))
+      : 'Good question!';
+    if (q.open || !q.parts.length) {
+      const m = model?.reply ? finish(model.reply) : '';
+      const sheet = factSheet(facts, u, hide, video?.opening);
+      if (m && !replyProblem(m, sheet, text, hiddenRows(facts, hide).map((r) => r.name))) return { kind, countries: isos, reply: m, action: 'Reply with this' };
+    }
+    // One plain "what does it mean" keeps its familiar wording.
+    if (q.count === 1 && q.parts.length === 1 && q.parts[0] === 'meaning' && !isos.length) return { kind, countries: isos, reply: meaningReply(facts, u), action: 'Reply with this' };
+    const reply = combinedReply(facts, u, isos, q.parts, q.count, video?.opening, hide, opener);
+    if (reply) return { kind, countries: isos, reply, action: 'Reply with this' };
+    return { kind, countries: isos, reply: sourceReply(facts, u), action: 'Reply with this' };
+  }
   // "Fym by index points I'm so confused": explain the number in plain words, from fixed text.
   if (meaning && !isos.length) return { kind, countries: isos, reply: meaningReply(facts, u), action: 'Reply with this' };
   if (isos.length) {
@@ -419,13 +533,12 @@ export function draftFor(text: string, facts: Facts | undefined, u: Unit | undef
     if (reply) return { kind, countries: isos, reply, action: 'Reply with this' };
   }
   const maths = (kind === 'other' || kind === 'praise') && doesMaths(text);
-  if (kind === 'question' || kind === 'correction' || maths) {
-    const sheet = factSheet(facts, u, hide);
+  if (kind === 'correction' || maths) {
+    const sheet = factSheet(facts, u, hide, video?.opening);
     const m = model?.reply ? finish(model.reply) : '';
     if (m && !replyProblem(m, sheet, text, hiddenRows(facts, hide).map((r) => r.name))) return { kind, countries: isos, reply: m, action: 'Reply with this' };
     if (kind === 'correction') return { kind, countries: isos, reply: metricLine(facts, u), action: 'Reply with this' };
-    if (maths) return { kind, countries: isos, reply: mathsReply(facts, u), action: 'Reply with this' };
-    return { kind, countries: isos, reply: sourceReply(facts, u), action: 'Reply with this' };
+    return { kind, countries: isos, reply: mathsReply(facts, u), action: 'Reply with this' };
   }
   return heart;
 }
@@ -452,21 +565,24 @@ export function maskForModel(text: string): string {
     .replace(/(^|[^\w@])@[\w.\-]{1,60}/g, '$1@viewer');
 }
 
-export function modelPrompt(text: string, title: string, facts: Facts | undefined, u: Unit | undefined, hide = true): { system: string; user: string } {
+export function modelPrompt(text: string, title: string, facts: Facts | undefined, u: Unit | undefined, hide = true, video?: VideoText): { system: string; user: string } {
   const system = [
     'You sort viewer comments on a YouTube Shorts channel that shows world maps of open data, and you draft short replies.',
     'Answer with JSON only: {"kind": one of "question","correction","critical","praise","spam","other", "countries": [ISO3 codes of every country the comment names or implies, e.g. "Danish" -> "DNK"], "reply": "..."}.',
     'kind: question = asks something; correction = says a number or rank is wrong; critical = attacks the topic, the metric or politics; praise = compliments or reactions; spam = ads, links, self-promotion; other = anything else.',
     'Viewers write internet slang and short forms: read them as meant (fym, wdym and wym = "what do you mean", idk = "I don\'t know", ngl = "not gonna lie", tbh = "to be honest", rn = "right now", u = "you"). Slang is never a country or a name, and the COMMENT line below already has it written out.',
+    'Answer EVERY question in the comment, one short sentence each, in the order asked: a comment with two questions gets two answers. If they ask about words from the video (VIDEO SAID, Opening), explain what those words meant.',
     'Answer what the viewer actually asks, in plain words a 12-year-old gets. If they are confused by the metric or its unit (for example "index points"), explain what the number measures using the Meaning line in FACTS. Never comment on their spelling or words, and never say something is not a country.',
     'The video is a quiz: never reveal or hint which countries are at the top of the ranking, and never say who is highest or first.',
-    'reply: only for question or correction, or a remark that does maths with the video\'s number (for example "that\'s 1 in 34 people"); otherwise "". At most 35 words. Start with a short friendly opener ("Good question!"). Use only numbers that appear in FACTS, copied exactly. Name the source as in FACTS. No emoji, no hashtags, no promises of future videos, no final full stop. If FACTS cannot answer it, say what the data shows instead.',
+    'reply: only for question or correction, or a remark that does maths with the video\'s number (for example "that\'s 1 in 34 people"); otherwise "". At most 45 words. Start with a short friendly opener ("Good question!"). Use only numbers that appear in FACTS, copied exactly. Name the source as in FACTS. No emoji, no hashtags, no promises of future videos, no final full stop. If FACTS cannot answer it, say what the data shows instead.',
     'House style (the channel owner\'s own reply, copy its shape, not its numbers): "Good picks! Same World Bank data (2024): $100 buys about $347 worth of US-priced goods in Vietnam, $343 in Madagascar and $302 in Uganda. That\'s 3 to 3.5 times what it buys in the US". Friendly opener, same source with the year in brackets, numbers highest first, one plain comparison. Never argue or defend.',
     '@viewer and [link] stand for a name and a link that were hidden; never write them in the reply.',
   ].join('\n');
   const user = [
     `VIDEO: ${title}`,
-    facts && u ? `FACTS:\n${factSheet(facts, u, hide).join('\n')}` : 'FACTS: none (write reply "")',
+    facts && u ? `FACTS:\n${factSheet(facts, u, hide, video?.opening).join('\n')}` : 'FACTS: none (write reply "")',
+    // Only the opening lines: later lines reveal the answer, which the model must not see.
+    ...(video?.lines?.length ? [`VIDEO SAID (first on-screen lines):\n${video.lines.slice(0, 2).join('\n')}`] : []),
     `COMMENT: ${text.slice(0, 600)}`,
     ...(plainText(text) !== text.trim() ? [`COMMENT WITH SLANG WRITTEN OUT: ${plainText(text).slice(0, 600)}`] : []),
   ].join('\n\n');
