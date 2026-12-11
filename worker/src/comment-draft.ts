@@ -269,7 +269,7 @@ const MEANING: Record<string, string> = {
   owid_median_income: 'Half the people live on less than this per day, after taxes and benefits, in dollars adjusted for local prices',
   owid_extreme_poverty: "It's the share of people living on less than $3 a day, in dollars adjusted for local prices",
   owid_productivity: "It's how much a worker produces in one hour of work, on average, in dollars adjusted for local prices",
-  wb_birth_rate: "It's how many babies are born in a year for every 1,000 people living there, men and children included",
+  wb_birth_rate: "It's how many babies are born in a year for every 1,000 people who live there, counting everyone, not just mothers",
   wb_fertility: "It's how many children a woman would have on average over her life at today's birth rates. About 2.1 keeps a population stable",
   wb_tertiary: "It's everyone enrolled in college or university as a share of the people at college age. It can pass 100% because older students count too",
   wb_mobile_subs: "It's active mobile phone subscriptions per 100 people. It can pass 100 because many people have more than one SIM card",
