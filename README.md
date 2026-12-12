@@ -301,12 +301,19 @@ account is marked posted instead of being posted twice.
   person, not per country or per area", what the rank strip opening ("America? Only 10th") was
   about with that country's real rank and value, and any named country's numbers. A question no
   rule can answer uses the model's checked reply, which is told to answer every question.
+- **Replies to our replies are a conversation.** A comment posted under one of our replies (YouTube
+  thread or Instagram reply) is marked "reply to our reply" in Telegram, and the model sees our
+  earlier reply. It answers their actual point in a sentence or two ("ok, thanks, but 10th is still
+  top of the pips!" gets "Very true! At 14.5 tonnes a person, the US is still more than 5 times the
+  world median of 2.7 tonnes"), never "Thanks for watching!", the "Same ... data" line or five words
+  in a row from our earlier reply. A plain "ok thanks" gets a heart. A new question or a country we
+  didn't cover goes through the normal rules.
 - **Critical or political comments** get "Fair point." and one neutral line on what the map
   counts, no rebuttal. Praise: "Heart it. No reply needed." Spam: remove it.
 - **The model only sorts.** Gemini (Groq if Gemini is down; `COMMENT_LLM_PROVIDERS`, never the
   VPS model) labels each comment and may word a reply to a general question; a reply with any number
   that is not in the video's facts, an emoji or a promise of a future video is thrown away for a fixed
-  one. Only the comment text (plus the video's own opening line) goes out, with @handles, links and emails masked, never the commenter's
+  one. Only the comment text (plus the video's own opening line and, for a follow-up, our earlier reply and their first comment) goes out, with @handles, links and emails masked, never the commenter's
   name or id (privacy.md). Both down: sorted by fixed rules. Rows in `comments` are deleted after 30 days.
 - **Nothing is posted.** Replies stay manual until the YouTube API audit is approved.
 
