@@ -397,6 +397,48 @@ export interface ModelView { kind?: string; countries?: string[]; reply?: string
 // What the video itself showed, so a reply can explain its own words ("what does ONLY rank 10 mean").
 export interface VideoText { opening?: Opening; lines?: string[] }
 
+// ---------- replies to our own replies ----------
+
+// A comment that answers one of our replies: `ours` is our latest reply before it, `theirs` the
+// viewer's first comment in the thread (absent when the thread starts with our own comment).
+export interface ThreadContext { ours: string; theirs?: string }
+
+// The words of a reply, lower case, for comparing two replies.
+const words = (s: string) => norm(s).replace(/[^a-z0-9.' ]+/g, ' ').split(/\s+/).filter(Boolean);
+
+// Why a follow-up reply would read like a form letter, or undefined if it reads like a conversation.
+// 12 Dec 2026: "ok. Thanks. But being 'only' 10th is still top of the pips!" got "Thanks for watching!
+// Same Our World in Data numbers (2025): United States is 10th highest of 175 ..." again.
+export function followUpProblem(reply: string, ours: string): string | undefined {
+  if (/\bthanks for watching\b/i.test(reply)) return 'says "Thanks for watching" in a conversation';
+  if (/\bsame\b.{0,40}\b(data|numbers)\b/i.test(reply)) return 'repeats the source line';
+  const a = words(reply);
+  const b = ` ${words(ours).join(' ')} `;
+  for (let i = 0; i + 5 <= a.length; i++) {
+    if (b.includes(` ${a.slice(i, i + 5).join(' ')} `)) return 'repeats our earlier reply';
+  }
+  return undefined;
+}
+
+// The plain fallback when the model can't word a follow-up: agree with the point about a country's
+// place and put its value next to the world median, in one sentence our earlier reply didn't use.
+export function followUpReply(facts: Facts, u: Unit, isos: string[]): string | undefined {
+  const iso = isos.find((x) => facts.ranking.some((r) => r.iso3 === x));
+  const r = iso && facts.ranking.find((x) => x.iso3 === iso);
+  const tie = tieOf(facts);
+  if (!r || tie?.median_at_floor || (tie && r.display === tie.display)) return undefined;
+  const vals = facts.ranking.map((x) => x.value).sort((a, b) => a - b);
+  const mid = vals.length % 2 ? vals[(vals.length - 1) / 2] : (vals[vals.length / 2 - 1] + vals[vals.length / 2]) / 2;
+  const times = mid > 0 ? r.value / mid : 0;
+  const who = inSentence(r.iso3, r.name);
+  const per = /\bper (person|capita)\b/i.test(facts.title) ? ' a person' : '';
+  const compare = times >= 2
+    ? `${times >= 3 ? `more than ${Math.floor(times)}` : 'about 2'} times the world median of ${facts.world_median}`
+    : times > 1 ? `above the world median of ${facts.world_median}` : `below the world median of ${facts.world_median}`;
+  const head = times > 1 ? 'Very true!' : 'Fair point!';
+  return finish(`${head} At ${valueText(r, u)}${per}, ${who} is still ${compare}`);
+}
+
 // ---------- answering every question in a comment ----------
 
 // The separate questions in a comment: "Why don't you say if it's per capita? And what does ONLY
@@ -488,7 +530,7 @@ export function combinedReply(facts: Facts, u: Unit, isos: string[], parts: Part
 // Puts the deterministic country lookup, the model's view (if any) and the facts together into
 // the one action Niko takes. `facts` is missing when the video isn't linked to a job.
 // `hide` keeps the top of the ranking out of every reply (all quiz formats; false only for SCALE).
-export function draftFor(text: string, facts: Facts | undefined, u: Unit | undefined, model?: ModelView, hide = true, video?: VideoText): Draft {
+export function draftFor(text: string, facts: Facts | undefined, u: Unit | undefined, model?: ModelView, hide = true, video?: VideoText, thread?: ThreadContext): Draft {
   const meaning = asksMeaning(text);
   let kind: CommentKind = KINDS.includes(model?.kind as CommentKind) ? (model!.kind as CommentKind) : guessKind(text);
   if (meaning && (kind === 'other' || kind === 'praise')) kind = 'question';
@@ -504,6 +546,10 @@ export function draftFor(text: string, facts: Facts | undefined, u: Unit | undef
     return heart;
   }
   if (kind === 'critical') return { kind, countries: isos, reply: metricLine(facts, u), action: 'Reply with this' };
+  if (thread) {
+    const d = followUpDraft(text, facts, u, model, hide, video, thread, kind, isos);
+    if (d) return d;
+  }
   // A question comment gets every question answered (11 Dec 2026: "per capita or per country?" AND
   // "what does ONLY rank 10 mean" got only the first answered). Fixed text and the video's own
   // numbers where a rule knows the answer; the model's checked reply when a question is left over.
@@ -543,6 +589,29 @@ export function draftFor(text: string, facts: Facts | undefined, u: Unit | undef
   return heart;
 }
 
+// A reply to one of our replies is a conversation: answer their actual point in a sentence or two,
+// never the stats block we already sent. The model words it (it sees our earlier reply); a fixed
+// sentence is the fallback for a point about a country's place; a plain "ok, thanks" gets a heart.
+// Returns undefined when the normal rules should answer (a new question or a country we didn't cover).
+function followUpDraft(text: string, facts: Facts, u: Unit, model: ModelView | undefined, hide: boolean, video: VideoText | undefined, thread: ThreadContext, kind: CommentKind, isos: string[]): Draft | undefined {
+  const sheet = factSheet(facts, u, hide, video?.opening);
+  const secret = hiddenRows(facts, hide).map((r) => r.name);
+  const m = model?.reply ? finish(model.reply) : '';
+  if (m && !replyProblem(m, sheet, text, secret) && !followUpProblem(m, thread.ours)) return { kind, countries: isos, reply: m, action: 'Reply with this' };
+  // Countries our earlier reply (or the opening it explained) already covered are the point, not new questions.
+  const covered = new Set([...findCountries(thread.ours, true), ...(video?.opening ? [video.opening.iso] : [])]);
+  const fresh = isos.filter((iso) => !covered.has(iso));
+  const q = kind === 'question' ? questionParts(text, fresh, video) : undefined;
+  if (fresh.length || (q && (q.open || q.parts.some((p) => p !== 'opening')))) return undefined;
+  // A disagreement is not something to agree with: the normal correction rules answer it.
+  if (kind === 'correction') return undefined;
+  const about = isos.length ? isos : asksAboutOpening(text, video?.opening) && video?.opening ? [video.opening.iso] : [];
+  const coveredInOurs = findCountries(thread.ours, true);
+  const point = followUpReply(facts, u, about.length ? about : /\b\d+(st|nd|rd|th)\b|#\d/i.test(text) ? coveredInOurs : []);
+  if (point && !followUpProblem(point, thread.ours)) return { kind, countries: isos, reply: point, action: 'Reply with this' };
+  return { kind, countries: isos, action: 'Heart it. No reply needed (they answered our reply).' };
+}
+
 // A short friendly opener, as in Niko's replies.
 // `namesWinner`: the comment names the #1 country, so a guess gets "Spot on!".
 export function openerFor(kind: CommentKind, text: string, countries: number, namesWinner = false): string {
@@ -565,7 +634,7 @@ export function maskForModel(text: string): string {
     .replace(/(^|[^\w@])@[\w.\-]{1,60}/g, '$1@viewer');
 }
 
-export function modelPrompt(text: string, title: string, facts: Facts | undefined, u: Unit | undefined, hide = true, video?: VideoText): { system: string; user: string } {
+export function modelPrompt(text: string, title: string, facts: Facts | undefined, u: Unit | undefined, hide = true, video?: VideoText, thread?: ThreadContext): { system: string; user: string } {
   const system = [
     'You sort viewer comments on a YouTube Shorts channel that shows world maps of open data, and you draft short replies.',
     'Answer with JSON only: {"kind": one of "question","correction","critical","praise","spam","other", "countries": [ISO3 codes of every country the comment names or implies, e.g. "Danish" -> "DNK"], "reply": "..."}.',
@@ -577,12 +646,17 @@ export function modelPrompt(text: string, title: string, facts: Facts | undefine
     'reply: only for question or correction, or a remark that does maths with the video\'s number (for example "that\'s 1 in 34 people"); otherwise "". At most 45 words. Start with a short friendly opener ("Good question!"). Use only numbers that appear in FACTS, copied exactly. Name the source as in FACTS. No emoji, no hashtags, no promises of future videos, no final full stop. If FACTS cannot answer it, say what the data shows instead.',
     'House style (the channel owner\'s own reply, copy its shape, not its numbers): "Good picks! Same World Bank data (2024): $100 buys about $347 worth of US-priced goods in Vietnam, $343 in Madagascar and $302 in Uganda. That\'s 3 to 3.5 times what it buys in the US". Friendly opener, same source with the year in brackets, numbers highest first, one plain comparison. Never argue or defend.',
     '@viewer and [link] stand for a name and a link that were hidden; never write them in the reply.',
+    ...(thread ? [
+      'THIS COMMENT ANSWERS OUR EARLIER REPLY (see CONVERSATION). It is a conversation, not a new comment. Write a reply for every kind except spam and critical.',
+      'Respond to their actual point in one or two short, natural sentences, like a person continuing a chat: agree when they are right, add at most one new fact from FACTS that supports their point. Never repeat our earlier reply, never write "Same ... data", never write "Thanks for watching". If they only say ok or thanks with no point, reply "".',
+    ] : []),
   ].join('\n');
   const user = [
     `VIDEO: ${title}`,
     facts && u ? `FACTS:\n${factSheet(facts, u, hide, video?.opening).join('\n')}` : 'FACTS: none (write reply "")',
     // Only the opening lines: later lines reveal the answer, which the model must not see.
     ...(video?.lines?.length ? [`VIDEO SAID (first on-screen lines):\n${video.lines.slice(0, 2).join('\n')}`] : []),
+    ...(thread ? [`CONVERSATION:\n${thread.theirs ? `Viewer first wrote: ${thread.theirs.slice(0, 400)}\n` : ''}We replied: ${thread.ours.slice(0, 400)}`] : []),
     `COMMENT: ${text.slice(0, 600)}`,
     ...(plainText(text) !== text.trim() ? [`COMMENT WITH SLANG WRITTEN OUT: ${plainText(text).slice(0, 600)}`] : []),
   ].join('\n\n');

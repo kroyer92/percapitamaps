@@ -33,7 +33,9 @@ server and shown only to the owner in the tool's private Telegram chat. The owne
 
 To sort a comment and word a suggested reply, the tool sends the comment text, with any @mentions, links and email
 addresses masked, together with the owner's own video title and the public statistics shown in that video, to one
-AI service acting for the owner as a processor:
+AI service acting for the owner as a processor. When the comment answers one of the owner's replies, the owner's
+earlier reply and the first comment of that thread are sent with it, masked the same way, so the suggestion fits the
+conversation. The service is one of:
 
 - Google's Gemini API ([Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms)). The owner's account is
   in the European Economic Area, so Google's paid-service data terms apply: prompts and answers are not used to

@@ -13,7 +13,7 @@ import type { Facts } from './facts.js';
 import { chatCommentJson } from './llm.js';
 import { ig, igToken, igTokenDead, IG_TOKEN_STEPS } from './publish.js';
 import { alert, esc, say } from './telegram.js';
-import { draftFor, maskForModel, modelPrompt, type Draft, type ModelView, type VideoText } from './comment-draft.js';
+import { draftFor, maskForModel, modelPrompt, type Draft, type ModelView, type ThreadContext, type VideoText } from './comment-draft.js';
 import type { Script } from './validate.js';
 import * as office from './activity.js';
 
@@ -28,6 +28,8 @@ export interface ViewerComment {
   text: string;
   published_at: string;
   link: string;
+  // Set when the comment answers one of our own replies (a conversation, not a new comment).
+  thread?: ThreadContext;
 }
 
 interface JobLite { id: number; facts: Facts | null; packaging: { title?: string } | null; format: string; script: Script | null }
@@ -63,6 +65,14 @@ export function unansweredYoutube(p: YtPayload): ViewerComment[] {
     const candidates: [YtComment, boolean][] = [[top, true], ...replies.map((r): [YtComment, boolean] => [r, false])];
     for (const [c, isTop] of candidates) {
       if (isOwn(c) || answered(c, isTop)) continue;
+      // A reply posted after one of ours is a follow-up to it (12 Dec 2026: "ok. Thanks. But being
+      // 'only' 10th is still top of the pips!" got the same stats block we had already sent).
+      const before = isTop ? [] : ownReplies.filter((r) => +new Date(r.snippet.publishedAt) < +new Date(c.snippet.publishedAt))
+        .sort((a, b) => +new Date(b.snippet.publishedAt) - +new Date(a.snippet.publishedAt));
+      const thread = before.length ? {
+        ours: before[0].snippet.textOriginal ?? before[0].snippet.textDisplay ?? '',
+        theirs: isOwn(top) ? undefined : (top.snippet.textOriginal ?? top.snippet.textDisplay ?? ''),
+      } : undefined;
       out.push({
         platform: 'youtube',
         id: c.id,
@@ -71,6 +81,7 @@ export function unansweredYoutube(p: YtPayload): ViewerComment[] {
         text: c.snippet.textOriginal ?? c.snippet.textDisplay ?? '',
         published_at: c.snippet.publishedAt,
         link: `https://www.youtube.com/watch?v=${videoId}&lc=${c.id}`,
+        ...(thread ? { thread } : {}),
       });
     }
   }
@@ -130,7 +141,10 @@ export function unansweredInstagram(mediaId: string, permalink: string, data: an
     const answered = (x: any) => replies.some((r) => isOwn(r) && +new Date(r.timestamp) > +new Date(x.timestamp) && (x === c || String(r.text ?? '').includes(`@${x.username}`)));
     for (const x of [c, ...replies]) {
       if (isOwn(x) || answered(x)) continue;
-      out.push({ platform: 'instagram', id: x.id, video_id: mediaId, author: x.username ?? 'someone', text: x.text ?? '', published_at: x.timestamp, link: permalink });
+      const ours = x === c ? undefined : replies.filter((r) => isOwn(r) && +new Date(r.timestamp) < +new Date(x.timestamp))
+        .sort((a, b) => +new Date(b.timestamp) - +new Date(a.timestamp))[0];
+      const thread = ours ? { ours: String(ours.text ?? ''), theirs: isOwn(c) ? undefined : String(c.text ?? '') } : undefined;
+      out.push({ platform: 'instagram', id: x.id, video_id: mediaId, author: x.username ?? 'someone', text: x.text ?? '', published_at: x.timestamp, link: permalink, ...(thread ? { thread } : {}) });
     }
   }
   return out;
@@ -197,7 +211,8 @@ function videoText(job: JobLite | undefined): VideoText | undefined {
 
 async function askModel(c: ViewerComment, title: string, facts: Facts | undefined, u: any, hide: boolean, video?: VideoText): Promise<ModelView | undefined> {
   try {
-    return await chatCommentJson<ModelView>({ temperature: 0.2, ...modelPrompt(maskForModel(c.text), title, facts, u, hide, video) });
+    const thread = c.thread ? { ours: maskForModel(c.thread.ours), theirs: c.thread.theirs ? maskForModel(c.thread.theirs) : undefined } : undefined;
+    return await chatCommentJson<ModelView>({ temperature: 0.2, ...modelPrompt(maskForModel(c.text), title, facts, u, hide, video, thread) });
   } catch (e: any) {
     console.warn('[comments] Gemini and Groq unavailable, sorting by rules:', e.message);
     return undefined;
@@ -208,7 +223,7 @@ export function telegramText(c: ViewerComment, job: JobLite | undefined, d: Draf
   const where = c.platform === 'instagram' ? 'Instagram' : 'YouTube';
   const video = job ? `#${job.id} ${esc(job.packaging?.title ?? '')}` : 'a video that is not linked to a job';
   const lines = [
-    `💬 <b>${where} comment</b> on ${video}`,
+    `💬 <b>${where} ${c.thread ? 'reply to our reply' : 'comment'}</b> on ${video}`,
     `<i>${esc(c.author)}:</i> ${esc(c.text.slice(0, 700))}`,
     '',
   ];
@@ -241,7 +256,7 @@ async function handle(list: ViewerComment[]): Promise<{ sent: number; waiting: n
     const hide = job?.format !== 'SCALE'; // every quiz format: the top of the ranking is the answer
     const video = videoText(job);
     const model = await askModel(c, job?.packaging?.title ?? '', u ? facts : undefined, u, hide, video);
-    const d = draftFor(c.text, u ? facts : undefined, u, model, hide, video);
+    const d = draftFor(c.text, u ? facts : undefined, u, model, hide, video, c.thread);
     await say(telegramText(c, job, d));
     await q(
       `INSERT INTO comments (platform, id, video_id, job_id, author, text, published_at, kind, action, reply)
