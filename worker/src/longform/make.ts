@@ -28,6 +28,7 @@ import { GAME_MIN_ROUNDS, gameLines, gameUnusable, planGame, roundsWanted } from
 import { gamePackaging, gameProps, gameScript, gameThumbProps, timeGame } from './game-time.js';
 import { longformStyle, type LongStyle } from './score.js';
 import { THEMES, themeByKey, type Theme } from './themes.js';
+import { linkerReady, queueShortLinks } from './links.js';
 
 // Pauses (seconds) that give the long video room to breathe: the Shorts run tighter.
 const GAP = 0.25;
@@ -553,29 +554,23 @@ export async function linkLongform(n: number, url: string, uploaded = false): Pr
   await q(`UPDATE longforms SET status = 'published', youtube_url = $2, publish_at = $3, updated_at = now() WHERE n = $1`, [n, url, goesPublic]);
   office.finished('publisher', `Long-form #${n} is on YouTube`);
   const related: RelatedShort[] = lf.related ?? [];
-  // A scheduled video can't be picked as a Short's Related video until it is public, so that list
-  // comes when it goes public (sendRelatedWhenPublic).
-  const later = related.length && goesPublic > new Date();
+  // The Shorts are pointed at it once it is public (sendRelatedWhenPublic, every 10 minutes).
+  const auto = related.length && await linkerReady();
   const lines = [
     uploaded ? `📺 Long-form #${n} is uploaded and scheduled: ${esc(url)}` : `🔗 Linked long-form #${n} to ${esc(url)}.`,
-    `It goes public ${fmtIn(goesPublic, config.localTz)} your time${later ? '. Then I send you the Shorts to point at it as Related video' : ''}.`,
+    `It goes public ${fmtIn(goesPublic, config.localTz)} your time${auto ? `. Then its ${related.length} related Shorts get a link to it in their description by themselves` : ''}.`,
     'Next week\'s long-form is made on Saturday evening.',
   ];
-  if (related.length && !later) {
-    lines.push('', ...relatedLines(related));
-    await q(`UPDATE longforms SET related_sent = true WHERE n = $1`, [n]);
-  }
   return lines.join('\n');
 }
 
-// YouTube's API has no setting for a Short's "Related video" or for end screens, so these stay
-// optional hand steps that help the long-form get views.
+// Only used while WF9 isn't installed yet (see links.ts): the old optional hand step.
 function relatedLines(related: RelatedShort[]): string[] {
   return [`<b>Optional, 2 min, helps it get views:</b> on each of these Shorts, Studio → Details → Related video → pick this long-form:`,
     ...related.map((r) => `• ${esc(r.title ?? `#${r.job_id}`)} ${esc(r.url)}`)];
 }
 
-// Runs every 10 minutes: once a long-form is public, the Related video list is sent.
+// Runs every 10 minutes: once a long-form is public, its Shorts are pointed at it (links.ts).
 export async function sendRelatedWhenPublic(): Promise<void> {
   const rows = await q<any>(`SELECT * FROM longforms WHERE status = 'published' AND NOT related_sent
     AND COALESCE(publish_at, updated_at) > now() - interval '7 days'`);
@@ -583,8 +578,14 @@ export async function sendRelatedWhenPublic(): Promise<void> {
     // A long-form linked before publish_at was stored goes public in the Sunday slot after its link.
     const goesPublic = lf.publish_at ? new Date(lf.publish_at) : publishSlot(new Date(lf.updated_at));
     if (goesPublic > new Date()) continue;
-    await q(`UPDATE longforms SET related_sent = true WHERE n = $1`, [lf.n]);
     const related: RelatedShort[] = lf.related ?? [];
+    if (related.length && await linkerReady()) {
+      // Silent: links.ts says so only if a Short couldn't be changed.
+      await queueShortLinks(lf.n, lf.packaging?.title ?? `Long-form #${lf.n}`, related.map((r) => r.job_id));
+      await q(`UPDATE longforms SET related_sent = true WHERE n = $1`, [lf.n]);
+      continue;
+    }
+    await q(`UPDATE longforms SET related_sent = true WHERE n = $1`, [lf.n]);
     if (!related.length) continue;
     await say([`🔗 Long-form #${lf.n} is public now: ${esc(lf.youtube_url ?? '')}`, '', ...relatedLines(related)].join('\n'));
   }
