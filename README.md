@@ -15,7 +15,7 @@ n8n (schedules, YouTube credentials)          render-worker (this repo, worker/)
   WF4 Instagram hourly ───────────────────►  POST /instagram/run
   WF5 Analyze   every 6 h, Sun 18:00 ─────►  /analytics/due, /analytics/snapshot, /report/weekly
   WF6 Comments  hourly at :40 ────────────►  POST /comments/youtube   new comments → checked reply → Telegram
-  WF7 Delete replaced video, WF8 Reschedule moved Shorts  every 5 min (auto-installed from n8n/workflows/auto/)
+  WF7 Delete replaced video, WF8 Reschedule moved Shorts  every 5 min, WF9 Link Shorts to long-form  every 10 min (auto-installed from n8n/workflows/auto/)
   WF0 Errors    any failure → Telegram
 ```
 
@@ -206,8 +206,11 @@ an hour, and arrives in Telegram with the thumbnail, a link to watch it, and App
 `YOUTUBE_API_UPLOADS=on`, Approve hands it to WF3 (job id `L<n>`), which uploads it scheduled for Sunday
 11:00 US Eastern with title, description and chapters, tags, comment and thumbnail (`thumbnails.set`;
 if YouTube refuses the thumbnail, Telegram says how to add it by hand), adds it to `PLAYLIST_LONGFORM`
-if set, and reports back, which links it. Telegram then lists the Shorts whose "Related video" could
-point to it (not in YouTube's API, so optional). With uploads off, Approve sends the steps to upload by
+if set, and reports back, which links it. When it goes public, WF9 (auto-installed) puts a line on top of
+the description of each Short made from the same datasets: `▶ Longer video: "<title>" on @PerCapitaMaps
+(Videos tab)`. The @mention is clickable on Shorts (plain URLs are not); a later long-form replaces the
+line. Studio's "Related video" can't be used: it isn't in the YouTube Data API, and automating Studio
+breaks YouTube's Terms. Telegram only speaks up if a Short couldn't be changed (`longform/links.ts`). With uploads off, Approve sends the steps to upload by
 hand and `/link L1 <url>` records it. `LONGFORM_AUTO=off` in `app/.env` stops the weekly run. Files: `renders/longform-N.mp4`, a
 download copy under `public/longform/` (deleted after 14 days; renders after 30).
 

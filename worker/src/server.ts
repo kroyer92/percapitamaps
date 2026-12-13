@@ -19,6 +19,7 @@ import { run } from './lib/proc.js';
 import * as office from './activity.js';
 import { studio } from './studio.js';
 import { commentsWatchdog, runCommentsCheck } from './comments.js';
+import { pendingShortLinks, shortLinkResult, shortLinkWatch } from './longform/links.js';
 import { linkLongform, longformThumbFailed, makeLongform, retryStuckUploads, sendRelatedWhenPublic, weeklyDue } from './longform/make.js';
 import { nationSite, nationHousekeeping } from './nation/site.js';
 import { nationTick } from './nation/make.js';
@@ -99,6 +100,12 @@ app.get('/jobs/:id', async (req, res) => {
 app.get('/youtube/reschedules', async (_req, res) => res.json(await pendingReschedules()));
 app.post('/youtube/reschedules/:id', async (req, res) => {
   await rescheduleResult(Number(req.params.id), { ok: !!req.body?.ok, detail: req.body?.detail ? String(req.body.detail).slice(0, 400) : undefined });
+  res.json({ ok: true });
+});
+// WF9: Shorts that get a link to the weekly long-form in their description (longform/links.ts).
+app.get('/youtube/shortlinks', async (_req, res) => res.json(await pendingShortLinks()));
+app.post('/youtube/shortlinks/:id', async (req, res) => {
+  await shortLinkResult(Number(req.params.id), { ok: !!req.body?.ok, detail: req.body?.detail ? String(req.body.detail).slice(0, 400) : undefined });
   res.json({ ok: true });
 });
 // The server's delete step (tools/autodeploy/youtube-delete.py): which old scheduled videos to
@@ -191,6 +198,7 @@ setInterval(async () => {
   // A long-form upload that never reported back is sent to WF3 again (longform/make.ts).
   await retryStuckUploads().catch((e) => console.error('[longform] upload retry', e.message));
   await sendRelatedWhenPublic().catch((e) => console.error('[longform] related list', e.message));
+  await shortLinkWatch().catch((e) => console.error('[longform] short links', e.message));
   // A Short rejected over the old "last place" wording for tied countries is made again (produce.ts).
   await requeueTiedRejects().catch((e) => console.error('[requeue tied]', e.message));
   const day = new Date().toISOString().slice(0, 10);
