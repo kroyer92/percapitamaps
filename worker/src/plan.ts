@@ -119,6 +119,23 @@ export function hookFallbacks(question: string, seed = 0): string[] {
   return wordCount(question) <= 9 ? [question, ...short] : short;
 }
 
+// Guess shows three countries, so its opening line (headline and voice) must ask WHICH of them wins.
+// "How much land would you own if divided equally?" over Australia, Canada and Mongolia (14 Dec 2026)
+// asked for an amount and got "This doesn't even make sense" from a viewer.
+export function asksWhich(line: string): boolean {
+  const t = line.trim();
+  return /\?$/.test(t) && (/^(which|where|in which|whose)\b/i.test(t) || /\bwhich (country|countries|nation|one|of these|of the three)\b/i.test(t));
+}
+
+// The plain Guess opening: the question when it already asks which country, otherwise one built from
+// the dataset's own title ("Which country has the most land per person?"), never a number.
+export function guessLine(question: string, f: Pick<Facts, 'title'>): string {
+  if (asksWhich(question) && wordCount(question) <= 9) return question;
+  const title = f.title.replace(/\s*\(.*?\)/g, '').trim();
+  const built = `Which country has the most ${title.charAt(0).toLowerCase()}${title.slice(1)}?`;
+  return wordCount(built) <= 9 && !numbersIn(built).length ? built : 'Which of these three countries comes out on top?';
+}
+
 const hookSlot = ({ question, seed }: Ctx, visual: string): Slot => {
   const [fallback, ...alts] = hookFallbacks(question, seed);
   return {
@@ -417,8 +434,14 @@ export function planFor(format: Format, question: string, f: Facts, opening?: Op
     const list = opts.map((o) => `${o.letter}, ${the(o.name)}`).join('; ');
     // The options are on screen from the first frame. Context comes before the pause, so nothing
     // stands between the pause and the answer; after it, the map shows the answer and #2.
+    const line = guessLine(question, f);
     return keep([
-      hookSlot(c, 'map_fill'),
+      {
+        ...hookSlot(c, 'map_fill'),
+        brief: `The opening question, at most 9 words, asking WHICH of the three countries wins, for example: "${line}". It must start with "Which" or "Where" and end with a question mark. Never ask how much or how many. Do not name any country or number.`,
+        fallback: line,
+        alts: [],
+      },
       {
         role: 'options',
         brief: `Ask the viewer to pick one: ${list}. Name all three in order.`,
