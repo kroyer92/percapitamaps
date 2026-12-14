@@ -5,7 +5,7 @@ import { chatJson } from './llm.js';
 import { factsForLlm, type Facts } from './facts.js';
 import * as P from './prompts.js';
 import { HIGH_END } from './data/catalog.js';
-import { fitLength, hookFallbacks, planFor, writePlanned, type Slot } from './plan.js';
+import { asksWhich, fitLength, guessLine, hookFallbacks, planFor, writePlanned, type Slot } from './plan.js';
 import { speakable } from './voice.js';
 import { spokenName, type Opening } from './opening.js';
 import { findCountries } from './comment-draft.js';
@@ -242,7 +242,8 @@ export async function generateContent(opts: {
     if (namedOptions(originalHook, facts, format).length) originalHook = script.beats[0].vo = hookFallbacks(question)[0];
     const optionNames = format === 'GUESS' ? facts.guess?.options.map((o) => o.name) : undefined;
     const h = await chatJson<{ hooks: Hook[]; test_first: number }>({ temperature: 0.6, system, user: P.hooksUser(question, script.beats[0].vo, optionNames) });
-    const hooks = (h.hooks ?? []).filter((x) => x?.text && wordCount(x.text) <= 10 && !isBanned(x.text) && !spoils(x.text, spoiler) && !namedOptions(x.text, facts, format).length && numbersIn(x.text).every((n) => allowed.has(n))).slice(0, 5);
+    // Guess: only lines that ask which of the three countries wins (asksWhich in plan.ts).
+    const hooks = (h.hooks ?? []).filter((x) => x?.text && wordCount(x.text) <= 10 && !isBanned(x.text) && !spoils(x.text, spoiler) && !namedOptions(x.text, facts, format).length && numbersIn(x.text).every((n) => allowed.has(n)) && (format !== 'GUESS' || asksWhich(x.text))).slice(0, 5);
     const dropped = (h.hooks ?? []).filter((x) => x?.text && namedOptions(x.text, facts, format).length);
     if (dropped.length) onStep(`Dropped ${dropped.length} hook(s) that named an answer option`);
     let chosen = -1;
@@ -287,6 +288,12 @@ export async function generateContent(opts: {
     }
     if (critic.verdict === 'pass') {
       if (opening) script.opening = opening;
+      // Last guard: whatever path wrote it, a Guess opens with a "which country" question.
+      if (format === 'GUESS' && !asksWhich(script.beats[0].vo)) {
+        onStep(`Guess opening "${script.beats[0].vo}" doesn't ask which country; using "${guessLine(question, facts)}"`);
+        script.beats[0].vo = guessLine(question, facts);
+        chosen = -1;
+      }
       if (opts.hot) endOnQuestion(script, facts);
       return { script, originalHook, hooks, chosenHook: chosen, hookType: opening ? 'RANK_STRIP' : chosen >= 0 ? hooks[chosen].type : 'SCRIPT', packaging: pk, critic };
     }

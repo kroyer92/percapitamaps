@@ -13,7 +13,7 @@ Already published or queued (do not repeat these angles or close variants):
 ${recent}
 Propose ${count} angles. Every video ranks countries from the highest value of its dataset down, so each question must be answered by the country with the HIGHEST value, in the dataset's own terms (its title and unit). Never turn a measure into something it doesn't measure: GDP per person shows where people earn the most, not where money goes furthest or where life is cheapest. No questions about the lowest, cheapest, least or fewest.
 Prefer angles where a viewer in the US or UK would confidently guess wrong. Use a trend signal when one genuinely fits; otherwise pick evergreen angles. About half should be about money, work, prices or technology.
-Formats: MAP_REVEAL (world map fills in, twist revealed), COUNTDOWN (top 10 ranking), THEN_NOW (race over decades; only for datasets with a long history), SCALE (only for totals that can be split as "if the world were 100 ..."), GUESS (three options, then the answer).
+Formats: MAP_REVEAL (world map fills in, twist revealed), COUNTDOWN (top 10 ranking), THEN_NOW (race over decades; only for datasets with a long history), SCALE (only for totals that can be split as "if the world were 100 ..."), GUESS (three options, then the answer; its question must ask WHICH country wins, starting with "Which" or "Where", never "how much" or "how many").
 Return JSON only:
 {"angles":[{
  "dataset_id": "...",
@@ -73,7 +73,7 @@ ${fixHint ? `- FIX THESE PROBLEMS FROM THE LAST ATTEMPT: ${fixHint}\n` : ''}Retu
 
 export function hooksUser(question: string, hook: string, options?: string[]): string {
   const opts = options?.length
-    ? `\nThe viewer picks from these options: ${options.join(', ')}. NEVER name any of them, not as a comparison ("4 times America's"), not to rule one out ("not India"), not as a question ("Is it the US?"), and no nicknames or demonyms (America, Americans, Chinese, Indian). Any line that names an option is thrown away.`
+    ? `\nThe viewer picks from these options: ${options.join(', ')}. EVERY line is a question that one of the options answers: it starts with "Which" or "Where" and ends with "?" (for example "Which country gives each person the most land?"). Never ask "how much" or "how many", and never write a statement. NEVER name any of the options, not as a comparison ("4 times America's"), not to rule one out ("not India"), not as a question ("Is it the US?"), and no nicknames or demonyms (America, Americans, Chinese, Indian). Any line that names an option is thrown away.`
     : '';
   return `TASK: write the first line. The first 1.5 seconds decide whether a viewer swipes. Never name the #1 country or its value; the ending reveals it.${opts}
 QUESTION: ${question}
