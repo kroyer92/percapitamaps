@@ -11,6 +11,7 @@ import { fmtIn, upcomingSlots } from './lib/time.js';
 import type { JobRow } from './produce.js';
 import * as office from './activity.js';
 import { approveNation } from './nation/make.js';
+import { isNetworkError, netReason, sleep } from './lib/net.js';
 import { jumpQueue, jumpText } from './reschedule.js';
 
 const PLAYLIST_NAMES: Record<Format, string> = {
@@ -124,8 +125,9 @@ export async function igToken(): Promise<string> {
   const age = stored ? Date.now() - +new Date(stored.refreshed_at) : Infinity;
   if (token && age > 20 * 86_400_000) {
     // Long-lived tokens last 60 days; refresh well before that.
-    const res = await fetch(`https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=${token}`);
-    const json: any = await res.json();
+    // A network blip here just keeps the current token; the next run refreshes it.
+    const json: any = await fetch(`https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=${token}`, { signal: AbortSignal.timeout(60_000) })
+      .then((r) => r.json(), () => ({}));
     if (json.access_token) {
       token = json.access_token;
       await setSetting('instagram_token', { token, refreshed_at: new Date().toISOString() });
@@ -136,12 +138,46 @@ export async function igToken(): Promise<string> {
   return token;
 }
 
+// A dropped connection, a timeout, a 5xx page or an error Meta itself calls transient is a passing
+// problem: the call is tried again (twice, 5 and 20 s apart). Only reads and the Reel container
+// (an unused one simply expires) are repeated; never media_publish or any other write, where a
+// repeat could post twice (the next run's caption check sorts out a publish that did go up).
+// Errors that stay are marked `temporary`, so the Reel waits for the next hourly run.
+const IG_RETRY_WAIT = [5_000, 20_000];
+
 export async function ig(pathPart: string, params: Record<string, string>, method = 'POST'): Promise<any> {
   const url = new URL(`https://graph.instagram.com/${config.instagramApiVersion}/${pathPart}`);
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-  const res = await fetch(url, { method, signal: AbortSignal.timeout(60_000) });
-  const json: any = await res.json();
-  if (json.error) throw Object.assign(new Error(`Instagram: ${json.error.message}`), { igCode: json.error.code });
+  const retries = method === 'GET' || pathPart.endsWith('/media') ? IG_RETRY_WAIT.length : 0;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await igOnce(url, method);
+    } catch (e: any) {
+      if (!e.temporary || attempt >= retries) throw e;
+      console.error(`[instagram] ${pathPart.split('/').pop()}: ${e.message}; trying again in ${IG_RETRY_WAIT[attempt] / 1000} s`);
+      await sleep(IG_RETRY_WAIT[attempt]);
+    }
+  }
+}
+
+async function igOnce(url: URL, method: string): Promise<any> {
+  let res: Response;
+  try {
+    res = await fetch(url, { method, signal: AbortSignal.timeout(60_000) });
+  } catch (e: any) {
+    const why = netReason(e);
+    const timeout = e?.name === 'TimeoutError';
+    // Never show the URL: the token is in it.
+    throw Object.assign(new Error(`Instagram: ${timeout ? 'no answer in 60 s' : `${e?.message ?? e}${why ? ` (${why})` : ''}`}`), { temporary: timeout || isNetworkError(e) });
+  }
+  const json: any = await res.json().catch(() => undefined);
+  if (!json) throw Object.assign(new Error(`Instagram: HTTP ${res.status} without a JSON answer`), { temporary: res.status >= 500 || res.status === 429 });
+  if (json.error) {
+    const err = json.error;
+    // 1/2 = unknown error / service unavailable, 4/17/32 = rate limits: all pass by themselves.
+    const temporary = err.is_transient === true || [1, 2, 4, 17, 32].includes(Number(err.code)) || res.status >= 500;
+    throw Object.assign(new Error(`Instagram: ${err.message}`), { igCode: err.code, temporary });
+  }
   return json;
 }
 
@@ -207,10 +243,45 @@ async function recentCaptions(token: string): Promise<{ id: string; caption: str
   try {
     const res = await ig(`${config.instagramUserId}/media`, { fields: 'id,caption', limit: '30', access_token: token }, 'GET');
     return (res.data ?? []).map((m: any) => ({ id: String(m.id), caption: String(m.caption ?? '') }));
-  } catch (e) {
-    if (igTokenDead(e)) throw e;
+  } catch (e: any) {
+    // Without this list a retry could post a Reel twice, so a passing failure skips the run.
+    if (igTokenDead(e) || e?.temporary) throw e;
     return [];
   }
+}
+
+// Passing network trouble (19 Dec 2026, ECONNRESET): Reels stay in line and the next hourly run
+// tries again. A Reel is only marked failed after IG_MAX_TRIES runs in a row hit such trouble, and
+// Telegram hears about it only when Instagram has been unreachable for IG_DOWN_ALERT_HOURS.
+const IG_MAX_TRIES = 6;
+const IG_DOWN_ALERT_HOURS = 6;
+type NetDown = { since: string; msg: string; alerted_at?: string };
+
+async function noteNetDown(msg: string): Promise<void> {
+  const prev = await getSetting<NetDown | null>('ig_net_down');
+  const now = new Date().toISOString();
+  const state: NetDown = prev ? { ...prev, msg } : { since: now, msg };
+  const hours = (Date.now() - +new Date(state.since)) / 3_600_000;
+  if (hours >= IG_DOWN_ALERT_HOURS && (!state.alerted_at || Date.now() - +new Date(state.alerted_at) > 86_400_000)) {
+    await say(`⚠️ Instagram has not answered for ${Math.round(hours)} hours (${esc(msg.slice(0, 200))}). Reels wait and go up by themselves once it answers again; nothing for you to do yet.`)
+      .catch((e) => console.error('[instagram] down notice failed', e));
+    state.alerted_at = now;
+  }
+  await setSetting('ig_net_down', state);
+}
+
+async function bumpTries(id: number): Promise<number> {
+  const tries = (await getSetting<Record<string, number>>('ig_retries')) ?? {};
+  tries[id] = (tries[id] ?? 0) + 1;
+  await setSetting('ig_retries', tries);
+  return tries[id];
+}
+
+async function clearTries(id: number): Promise<void> {
+  const tries = (await getSetting<Record<string, number>>('ig_retries')) ?? {};
+  if (!(id in tries)) return;
+  delete tries[id];
+  await setSetting('ig_retries', tries);
 }
 
 let igRunning: Promise<IgRun> | undefined;
@@ -232,12 +303,18 @@ async function instagramDueInner(): Promise<IgRun> {
     await igWhoAmI(token);
     captions = await recentCaptions(token);
   } catch (e: any) {
+    if (e?.temporary) {
+      console.error(`[instagram] not reachable, Reels wait for the next run: ${e.message}`);
+      await noteNetDown(String(e.message ?? e).replace(/^Instagram: /, ''));
+      return { posted, failed, skipped: 'Instagram not reachable, posts wait for the next run' };
+    }
     if (!igTokenDead(e)) throw e;
     await markTokenBroken(String(e.message ?? e).replace(/^Instagram: /, ''));
     return { posted, failed, skipped: 'token dead, posts wait' };
   }
+  await setSetting('ig_net_down', null);
   const recovered = await tokenRecovered();
-  if (recovered.length) await say(`✅ Instagram token works again. Posting ${recovered.map((id) => `#${id}`).join(', ')} now (up to 3 per hour).`);
+  if (recovered.length) await say(`✅ Instagram token works again. Posting ${recovered.map((id) => `#${id}`).join(', ')} now (up to 3 per hour).`).catch((e) => console.error('[instagram] notice failed', e));
   const due = await q<JobRow & { ig_due_at: Date }>(`SELECT * FROM jobs WHERE ig_due_at <= now() AND ig_status IS NULL AND video_path IS NOT NULL ORDER BY ig_due_at LIMIT 3`);
   for (const job of due) {
     const caption = [job.packaging.ig_caption, '', job.facts.source_line, '', (job.packaging.ig_hashtags ?? []).join(' ')].join('\n');
@@ -245,6 +322,7 @@ async function instagramDueInner(): Promise<IgRun> {
     const already = own.length >= 20 ? captions.find((c) => c.caption.trim().startsWith(own)) : undefined;
     if (already) {
       await q(`UPDATE jobs SET ig_status = 'posted', ig_media_id = $2 WHERE id = $1`, [job.id, already.id]);
+      await clearTries(job.id);
       continue;
     }
     office.working('publisher', `Posting #${job.id} to Instagram`, job.id);
@@ -263,6 +341,7 @@ async function instagramDueInner(): Promise<IgRun> {
       if (status !== 'FINISHED') throw new Error('Instagram took more than 10 minutes to process the video');
       const media = await ig(`${config.instagramUserId}/media_publish`, { creation_id: container.id, access_token: token });
       await q(`UPDATE jobs SET ig_status = 'posted', ig_media_id = $2 WHERE id = $1`, [job.id, media.id]);
+      await clearTries(job.id);
       posted.push(job.id);
       office.finished('publisher', `#${job.id} is live on Instagram`, job.id);
     } catch (e: any) {
@@ -271,6 +350,18 @@ async function instagramDueInner(): Promise<IgRun> {
         await markTokenBroken(String(e.message ?? e).replace(/^Instagram: /, ''));
         office.failed('publisher', `Instagram token stopped working; #${job.id} waits`, job.id);
         break;
+      }
+      if (e?.temporary || isNetworkError(e)) {
+        // Not this video's fault either: it keeps its place and the next run tries again (the
+        // caption check above catches a Reel that did go up before the connection dropped).
+        const tries = await bumpTries(job.id);
+        if (tries < IG_MAX_TRIES) {
+          console.error(`[instagram] #${job.id} try ${tries}/${IG_MAX_TRIES}: ${e.message}; next run tries again`);
+          office.failed('publisher', `Instagram did not answer for #${job.id}; trying again next hour`, job.id);
+          await noteNetDown(String(e.message ?? e).replace(/^Instagram: /, ''));
+          break;
+        }
+        await clearTries(job.id);
       }
       await q(`UPDATE jobs SET ig_status = 'failed' WHERE id = $1`, [job.id]);
       failed.push(`#${job.id}: ${e.message}`);
@@ -312,4 +403,16 @@ export async function igTokenSweep(): Promise<void> {
   if (failed?.n && !(await getSetting<TokenBroken | null>('ig_token_broken'))) {
     await setSetting('ig_token_broken', { msg: 'session invalidated (25 Nov security check)', since: new Date().toISOString() });
   }
+}
+
+// Once (19 Dec 2026): a Reel that failed in the last 2 days, before passing network errors were
+// tried again, goes back in line. The caption check stops a repost if it did go up.
+export async function igNetSweep(): Promise<void> {
+  if (await getSetting<boolean>('ig_net_sweep_2026_12_19')) return;
+  await setSetting('ig_net_sweep_2026_12_19', true);
+  const back = await q<{ id: number }>(
+    `UPDATE jobs SET ig_status = NULL WHERE ig_status = 'failed' AND ig_media_id IS NULL AND video_path IS NOT NULL
+       AND ig_due_at > now() - interval '2 days' RETURNING id`,
+  );
+  if (back.length) console.log(`[instagram] put back in line after the network fix: ${back.map((b) => `#${b.id}`).join(', ')}`);
 }

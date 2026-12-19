@@ -1,6 +1,7 @@
 // Telegram Bot API helpers. The bot itself (commands and buttons) lives in bot.ts.
 import fs from 'node:fs';
 import { config } from './config.js';
+import { isNetworkError, netReason, sleep } from './lib/net.js';
 
 const api = (method: string) => `https://api.telegram.org/bot${config.telegramToken}/${method}`;
 
@@ -9,16 +10,28 @@ export type Keyboard = { text: string; callback_data: string }[][];
 // "fetch failed" alone says nothing (job #137's preview, 9 Dec 2026); add the low-level reason
 // (ECONNRESET, EAI_AGAIN, UND_ERR_SOCKET...) and how long it ran, so the next one can be told apart
 // from a busy server. The token is in the URL, so the URL itself is never shown.
-async function callApi(method: string, init: RequestInit): Promise<Response> {
-  const started = Date.now();
-  try {
-    return await fetch(api(method), init);
-  } catch (e: any) {
-    const c = e?.cause;
-    const why = c ? [c.code, c.message].filter(Boolean).join(' ') : '';
-    const err: any = new Error(`${e?.message ?? e}${why ? ` (${why})` : ''} after ${Math.round((Date.now() - started) / 1000)} s`);
-    err.name = e?.name;
-    throw err;
+// A dropped connection is tried again twice (after 3 and 10 s) before it counts as failed
+// (19 Dec 2026: one "read ECONNRESET after 0 s" turned a fine Instagram run into a WF4 alert).
+// A timeout is not retried: Telegram may have got the message anyway.
+const RETRY_WAIT = [3_000, 10_000];
+
+async function callApi(method: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const started = Date.now();
+    try {
+      return await fetch(api(method), { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    } catch (e: any) {
+      if (attempt < RETRY_WAIT.length && e?.name !== 'TimeoutError' && isNetworkError(e)) {
+        console.error(`[telegram] ${method}: ${e?.message ?? e} (${netReason(e)}); trying again in ${RETRY_WAIT[attempt] / 1000} s`);
+        await sleep(RETRY_WAIT[attempt]);
+        continue;
+      }
+      const why = netReason(e);
+      const err: any = new Error(`${e?.message ?? e}${why ? ` (${why})` : ''} after ${Math.round((Date.now() - started) / 1000)} s${attempt ? ` (${attempt + 1} tries)` : ''}`);
+      err.name = e?.name;
+      err.cause = e?.cause;
+      throw err;
+    }
   }
 }
 
@@ -27,8 +40,7 @@ export async function tg<T = any>(method: string, params: Record<string, unknown
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  }, timeoutMs);
   const json: any = await res.json();
   if (!json.ok) {
     // A formatting slip (a stray "<" or "&", a tag cut in half) must never cost a message: send the
@@ -161,7 +173,7 @@ async function sendMedia(
     for (const [k, v] of Object.entries(extra)) form.set(k, v);
     if (keyboard) form.set('reply_markup', JSON.stringify({ inline_keyboard: keyboard }));
     form.set(field, await fs.openAsBlob(file), name);
-    const res = await callApi(method, { method: 'POST', body: form, signal: AbortSignal.timeout(timeoutMs) });
+    const res = await callApi(method, { method: 'POST', body: form }, timeoutMs);
     return (await res.json()) as any;
   };
   let json = await post(true);

@@ -11,7 +11,7 @@ import { queueHotSeeds } from './hot.js';
 import { pendingReschedules, rescheduleResult, rescheduleWatch } from './reschedule.js';
 import { produceOne, cleanupOldRenders, requeueTiedRejects, resendLostPreviews, redoLongHookFails, redoTruePeakFails, redoSpellingFails } from './produce.js';
 import { discover } from './discover.js';
-import { instagramDue, linkVideo, igTokenSweep } from './publish.js';
+import { instagramDue, linkVideo, igTokenSweep, igNetSweep } from './publish.js';
 import { dueSnapshots, storeChannel, storeSnapshot, weeklyReport } from './analytics.js';
 import { startBot } from './bot.js';
 import { alert, say, esc } from './telegram.js';
@@ -56,13 +56,16 @@ app.post('/discover', (_req, res) => {
 // WF4: post due Reels to Instagram.
 app.post('/instagram/run', async (_req, res) => {
   res.status(202).json({ started: true });
+  let r;
   try {
-    const r = await instagramDue();
-    if (r.posted.length) await say(`📸 Posted to Instagram: ${r.posted.map((id) => `#${id}`).join(', ')}`);
-    if (r.failed.length) await alert(`Instagram failed: ${r.failed.join('; ')}`);
+    r = await instagramDue();
   } catch (e: any) {
-    await alert(`WF4 Instagram failed: ${e.message}`);
+    return alert(`WF4 Instagram failed: ${e.message}`);
   }
+  // A Telegram hiccup on the "posted" message is not an Instagram failure (19 Dec 2026: the Reel was
+  // fine, the message after it got ECONNRESET and the alert blamed Instagram).
+  if (r.posted.length) await say(`📸 Posted to Instagram: ${r.posted.map((id) => `#${id}`).join(', ')}`).catch((e) => console.error('[telegram] posted notice failed', e));
+  if (r.failed.length) await alert(`Instagram failed: ${r.failed.join('; ')}`);
 });
 
 // WF3 (after the API audit): n8n uploaded the video and reports its id.
@@ -250,6 +253,8 @@ app.listen(config.port, async () => {
   await redoSpellingFails().catch((e) => console.error('[redo spelling]', e.message));
   // Instagram posts marked failed after the 25 Nov security check retry once a token works (#97).
   await igTokenSweep().catch((e) => console.error('[ig token sweep]', e.message));
+  // Reels that failed on a passing network error in the last 2 days go back in line (19 Dec 2026).
+  await igNetSweep().catch((e) => console.error('[ig net sweep]', e.message));
   // Pinned news Shorts (data/pinned.ts, GTA VI on 25 Nov 2026): queued at the front and made now.
   await queuePinned().catch((e) => console.error('[pinned]', e.message));
   // The argue-about slot's first topics (data/hot.ts): queued once, made in normal turns.
