@@ -93,8 +93,32 @@ export function unansweredYoutube(p: YtPayload): ViewerComment[] {
 let igUsername: string | undefined;
 
 // What the last check saw, for /status and the watchdog below (setting 'comments_last_run').
-export interface CommentsRun { at: string; youtube: boolean; ig_reels: number; ig_read: number; ig_errors: number; unanswered: number; sent: number }
-let igSeen = { reels: 0, read: 0, errors: 0 };
+export interface CommentsRun { at: string; youtube: boolean; ig_reels: number; ig_read: number; ig_errors: number; ig_hidden?: number; unanswered: number; sent: number }
+let igSeen = { reels: 0, read: 0, errors: 0, hidden: 0 };
+
+// Pages of a list call (media, comments). One call used to stop at its first page, so a busy Reel's
+// newer comments, or Reels past the first page, were never read and nobody heard about it.
+const IG_MAX_PAGES = 5;
+async function igPages(pathPart: string, params: Record<string, string>, stop?: (page: any[]) => boolean): Promise<any[]> {
+  const all: any[] = [];
+  let after: string | undefined;
+  for (let i = 0; i < IG_MAX_PAGES; i++) {
+    const res = await ig(pathPart, { ...params, ...(after ? { after } : {}) }, 'GET');
+    const page: any[] = res.data ?? [];
+    all.push(...page);
+    after = res.paging?.next ? res.paging?.cursors?.after : undefined;
+    if (!after || !page.length || stop?.(page)) break;
+  }
+  return all;
+}
+
+// Pure: how many comments Instagram says a Reel has (comments_count, replies included) that the
+// comments list did not give us. Above 0 means Instagram holds some back from the app.
+export function igHiddenCount(count: number | undefined, data: any[]): number {
+  if (count === undefined || count === null || !isFinite(Number(count))) return 0;
+  const seen = (data ?? []).reduce((n, c) => n + 1 + (c.replies?.data?.length ?? 0), 0);
+  return Math.max(0, Number(count) - seen);
+}
 
 // Meta's answer when the token may not read comments ((#10) / (#200) / "permission").
 export function igPermissionError(msg: string): boolean {
@@ -118,8 +142,10 @@ async function recentMedia(token: string): Promise<{ id: string; permalink?: str
   const byId = new Map<string, { id: string; permalink?: string; count?: number }>();
   const cutoff = Date.now() - MAX_AGE_DAYS * 86_400_000;
   try {
-    const res = await ig(`${config.instagramUserId}/media`, { fields: 'id,permalink,timestamp,comments_count', limit: '50', access_token: token }, 'GET');
-    for (const m of res.data ?? []) {
+    // Newest first: stop once a page reaches past the 30 days.
+    const list = await igPages(`${config.instagramUserId}/media`, { fields: 'id,permalink,timestamp,comments_count', limit: '50', access_token: token },
+      (page) => page.some((m) => +new Date(m.timestamp) < cutoff));
+    for (const m of list) {
       if (+new Date(m.timestamp) < cutoff) continue;
       byId.set(m.id, { id: m.id, permalink: m.permalink, count: m.comments_count });
     }
@@ -151,11 +177,12 @@ export function unansweredInstagram(mediaId: string, permalink: string, data: an
 }
 
 async function instagramComments(): Promise<ViewerComment[]> {
-  igSeen = { reels: 0, read: 0, errors: 0 };
+  igSeen = { reels: 0, read: 0, errors: 0, hidden: 0 };
   if (!config.instagramToken || !config.instagramUserId) return [];
   const token = await igToken();
   const out: ViewerComment[] = [];
   const errors: string[] = [];
+  const hidden: { link: string; n: number; count: number; id: string }[] = [];
   let read = 0;
   try {
     igUsername ??= (await ig('me', { fields: 'username', access_token: token }, 'GET')).username as string;
@@ -164,11 +191,14 @@ async function instagramComments(): Promise<ViewerComment[]> {
   }
   const media = errors.length ? [] : await recentMedia(token);
   for (const m of media) {
-    if (m.count === 0) continue; // nothing to read, saves a call
+    // Every Reel is read, also one whose comments_count says 0: the count can lag behind a new
+    // comment, and a skipped Reel was a silent gap.
     try {
       const permalink = m.permalink ?? (await ig(m.id, { fields: 'permalink', access_token: token }, 'GET')).permalink ?? '';
-      const res = await ig(`${m.id}/comments`, { fields: 'id,text,username,timestamp,replies{id,text,username,timestamp}', limit: '50', access_token: token }, 'GET');
-      out.push(...unansweredInstagram(m.id, permalink, res.data ?? [], igUsername));
+      const data = await igPages(`${m.id}/comments`, { fields: 'id,text,username,timestamp,replies{id,text,username,timestamp}', limit: '50', access_token: token });
+      out.push(...unansweredInstagram(m.id, permalink, data, igUsername));
+      const n = igHiddenCount(m.count, data);
+      if (n > 0) hidden.push({ link: permalink, n, count: m.count!, id: m.id });
       read++;
     } catch (e: any) {
       // One deleted or broken Reel must not hide the comments on all the others.
@@ -176,23 +206,47 @@ async function instagramComments(): Promise<ViewerComment[]> {
       console.warn(`[comments] Instagram media ${m.id}:`, e.message);
     }
   }
-  igSeen = { reels: media.length, read, errors: errors.length };
-  console.log(`[comments] Instagram: ${media.length} Reels, ${read} read, ${out.length} unanswered, ${errors.length} errors`);
-  if (read > 0 || !errors.length) {
+  igSeen = { reels: media.length, read, errors: errors.length, hidden: hidden.reduce((a, h) => a + h.n, 0) };
+  console.log(`[comments] Instagram: ${media.length} Reels, ${read} read, ${out.length} unanswered, ${errors.length} errors, ${igSeen.hidden} held back`);
+  await warnHidden(hidden).catch((e) => console.error('[comments] hidden-comments notice failed', e.message));
+  if (!errors.length) {
     await setSetting('ig_comments_error', null);
     return out;
   }
-  // Nothing could be read. Say why with the exact fix, again once a day while it stays broken.
   const msg = errors[0];
   // A dead token is already reported (once a day) by the Instagram posting run.
   if (igTokenDead(msg)) return out;
+  // Say why with the exact fix, again once a day while it stays broken. Before 20 Dec 2026 this
+  // only happened when NO Reel could be read, so a few broken Reels lost their comments silently.
   const prev = await getSetting<{ msg: string; at: string } | string | null>('ig_comments_error');
   const last = prev && typeof prev === 'object' ? prev : undefined;
   if (!last || last.msg !== msg || Date.now() - +new Date(last.at) > 86_400_000) {
     await setSetting('ig_comments_error', { msg, at: new Date().toISOString() });
-    await say(`⚠️ <b>Instagram comments are not coming through.</b> YouTube comments still do.\n${igFixText(esc(msg))}`);
+    const head = read > 0
+      ? `⚠️ <b>Comments on ${errors.length} of ${media.length} Instagram Reels could not be read.</b> The other Reels and YouTube still come through.`
+      : '⚠️ <b>Instagram comments are not coming through.</b> YouTube comments still do.';
+    await say(`${head}\n${igFixText(esc(msg))}`);
   }
   return out;
+}
+
+// Instagram counts comments the app is not given (age-restricted Reel, a commenter you restricted,
+// Meta's own filters). Those can't get a draft, so say so instead of staying quiet: once per Reel
+// and count, so the same held-back comment is reported once.
+async function warnHidden(hidden: { link: string; n: number; count: number; id: string }[]): Promise<void> {
+  const told = (await getSetting<Record<string, number>>('ig_hidden_told')) ?? {};
+  const fresh = hidden.filter((h) => told[h.id] !== h.count);
+  if (!fresh.length) return;
+  const total = fresh.reduce((a, h) => a + h.n, 0);
+  const lines = fresh.slice(0, 5).map((h) => `• ${h.n} of ${h.count} on <a href="${esc(h.link)}">this Reel</a>`);
+  await say([
+    `⚠️ <b>Instagram shows ${total} comment${total === 1 ? '' : 's'} it does not give the bot</b>, so ${total === 1 ? 'it gets' : 'they get'} no draft:`,
+    ...lines,
+    'Your move: send Claude a screenshot of them for the reply text.',
+  ].join('\n'));
+  const keep: Record<string, number> = {};
+  for (const h of hidden) keep[h.id] = h.count;
+  await setSetting('ig_hidden_told', keep);
 }
 
 // ---------- shared ----------
@@ -272,7 +326,7 @@ export async function checkComments(p: YtPayload): Promise<{ sent: number; waiti
   const youtube = Array.isArray(p.threads);
   const list = [...unansweredYoutube(p), ...(await instagramComments())];
   const r = await handle(list);
-  const run: CommentsRun = { at: new Date().toISOString(), youtube, ig_reels: igSeen.reels, ig_read: igSeen.read, ig_errors: igSeen.errors, unanswered: list.length, sent: r.sent };
+  const run: CommentsRun = { at: new Date().toISOString(), youtube, ig_reels: igSeen.reels, ig_read: igSeen.read, ig_errors: igSeen.errors, ig_hidden: igSeen.hidden, unanswered: list.length, sent: r.sent };
   await setSetting('comments_last_run', run);
   if (youtube) await setSetting('comments_last_wf6', run.at);
   if (r.sent) office.finished('analyst', `Drafted replies to ${r.sent} comment${r.sent === 1 ? '' : 's'}`);
@@ -331,6 +385,6 @@ export async function commentsWatchdog(): Promise<void> {
 export async function commentsStatus(tz: string, fmt: (d: Date, tz: string) => string): Promise<string> {
   const r = await getSetting<CommentsRun | null>('comments_last_run');
   if (!r) return 'Comment drafts: no check yet';
-  const ig = r.ig_reels ? `Instagram ${r.ig_read}/${r.ig_reels} Reels read${r.ig_errors ? `, ${r.ig_errors} errors` : ''}` : 'Instagram not read';
+  const ig = r.ig_reels ? `Instagram ${r.ig_read}/${r.ig_reels} Reels read${r.ig_errors ? `, ${r.ig_errors} errors` : ''}${r.ig_hidden ? `, ${r.ig_hidden} comments held back by Instagram` : ''}` : 'Instagram not read';
   return `Comment drafts: last check ${fmt(new Date(r.at), tz)} (${r.youtube ? 'YouTube + ' : 'no YouTube, '}${ig}; ${r.sent} drafted)`;
 }
